@@ -6,12 +6,17 @@ The result runs entirely in pure HTML/CSS; optional JavaScript add-ons are avail
 
 ## Examples
 
-Several interactive outputs are checked into [`examples/`](examples/) and mirrored online:
+Several outputs are checked into [`examples/`](examples/) and mirrored online:
 
 - [Hanoi 4 (JS clock)](https://bucket.svc.moe/uploads/wss/hanoi4_js.html)
 - [Hanoi 4 (CSS clock)](https://bucket.svc.moe/uploads/wss/hanoi4_nojs.html)
 - [Horsle (JS debugger)](https://bucket.svc.moe/uploads/wss/horsle_js_step.html)
 - [RPG (JS clock)](https://bucket.svc.moe/uploads/wss/rpg_js.html)
+- [Game of Life (JS clock)](https://bucket.svc.moe/uploads/wss/life.html)
+- [MT19937 (JS clock)](https://bucket.svc.moe/uploads/wss/mt19937.html)
+- [Quine, WAT (JS clock)](https://bucket.svc.moe/uploads/wss/quine.html)
+- [Quine, Rust (JS clock)](https://bucket.svc.moe/uploads/wss/quine_rs.html)
+- [rand() (JS debugger)](https://bucket.svc.moe/uploads/wss/rand.html)
 
 ## Prerequisites
 
