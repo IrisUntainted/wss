@@ -115,6 +115,15 @@ pub(super) fn skip_base_pass(logic: &mut Doc, support: &mut Doc) {
     let Some(decls) = execute_keyframe_decls(support) else {
         return;
     };
+    for item in decls.iter_mut() {
+        if let DeclItem::Decl(d) = item
+            && let Node::List { sep, items } = &mut d.value
+            && items.len() == 2
+            && items.iter().all(|n| matches!(n, Node::Var { .. }))
+        {
+            *sep = ListSep::Adjacent;
+        }
+    }
     let wrapped = logic
         .items
         .iter_mut()
@@ -162,9 +171,16 @@ fn var_with_fallback(name: &str, fallback: Node) -> Node {
 
 fn is_unregistered_flag(name: &str) -> bool {
     let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_page_var = |s: &str| {
+        let rest = s
+            .strip_prefix('s')
+            .or_else(|| s.strip_prefix('k'))
+            .unwrap_or(s);
+        is_digits(rest)
+    };
     name.strip_prefix("--pcg").is_some_and(is_digits)
-        || name.strip_prefix("--mwdp").is_some_and(is_digits)
-        || name.strip_prefix("--cswdp").is_some_and(is_digits)
+        || name.strip_prefix("--mwdp").is_some_and(is_page_var)
+        || name.strip_prefix("--cswdp").is_some_and(is_page_var)
 }
 
 /// Prints `.terminal` logic with heavy next-state compute declarations gated

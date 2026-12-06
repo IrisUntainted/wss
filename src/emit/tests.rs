@@ -428,10 +428,10 @@ fn emit_html_callstack_visualizer_tracks_read_and_write_slots() {
         "@function --csmerge(--idx <integer>, --prev <integer>) returns <integer>",
         "style(--ctl0: var(--idx))",
         "--cswdp0: var(--nb, 0)var(--na, if(style(--cswdp_any: 0): 0; else: if(",
-        "--cswdps0: var(--nb, 0) var(--na, if(style(--cswdp0: 0): ));",
-        "--cswdpk0: var(--nb, 0) var(--na, if(not style(--cswdp0: 0): ));",
+        "--cswdps0: var(--nb, 0)var(--na, if(style(--cswdp0: 0): ));",
+        "--cswdpk0: var(--nb, 0)var(--na, if(not style(--cswdp0: 0): ));",
         &format!(
-            "{}: var(--cswdps0, --csmerge(0, var({}, 0))) var(--cswdpk0, var({}, 0));",
+            "{}: var(--cswdps0, --csmerge(0, var({}, 0)))var(--cswdpk0, var({}, 0));",
             Emitter::shadow_name(0, &cs0_name),
             cs0_prev,
             cs0_prev
@@ -726,10 +726,10 @@ fn emit_html_memory_store_merge_expr_flattens_slot_conditions() {
         "--mta0: var(--nb, 0) var(--na, if(",
         "--mta0b: var(--nb, 0) var(--na, if(",
         "--mwdp0: var(--nb, 0)var(--na, if(style(--mwdp_any: 0): 0; else: if(",
-        "--mwdps0: var(--nb, 0) var(--na, if(style(--mwdp0: 0): ));",
-        "--mwdpk0: var(--nb, 0) var(--na, if(not style(--mwdp0: 0): ));",
+        "--mwdps0: var(--nb, 0)var(--na, if(style(--mwdp0: 0): ));",
+        "--mwdpk0: var(--nb, 0)var(--na, if(not style(--mwdp0: 0): ));",
         &format!(
-            "{}: var(--mwdps0, --mmerge16(0, 1, {})) var(--mwdpk0, {});",
+            "{}: var(--mwdps0, --mmerge16(0, 1, {}))var(--mwdpk0, {});",
             Emitter::shadow_name(0, &m0_name),
             m0_prev,
             m0_prev
