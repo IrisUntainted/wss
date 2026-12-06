@@ -1,4 +1,4 @@
-<!-- compile command: ./target/release/wss examples/freedos/8086tiny_wss.wasm --rom examples/freedos/rom.bin --memory-bytes 262144 --js-memory --fast-pc --no-visualizers --no-indicators -o examples/freedos/freedos_wss.html -->
+<!-- compile command: ./target/release/wss examples/freedos/8086tiny_wss.wasm --rom examples/freedos/rom.bin --memory-bytes 262144 --js-memory --fast-pc --no-indicators -o examples/freedos/freedos_wss.html -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -28,6 +28,9 @@
 .shift-label:hover:active { background:#ddd;}
 .shift-state:checked~.row .shift-label { background:#c8c8c8;border-color:#aaa;box-shadow:inset 0 2px 4px rgba(0,0,0,0.2);}
 .unsupported { --support:--support-test();display:if(style(--support:2):none;else:flex);position:fixed;inset:0;z-index:100;align-items:center;justify-content:center;background:rgba(0,0,0,0.85);color:#fff;padding:2rem;text-align:center;font-size:1rem;line-height:1.5;}
+.js-memvis-frame { width:min(980px,calc(100vw - 24px));box-sizing:border-box;overflow:auto;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,0.05);outline:1px solid #ddd;margin:12px auto 0;background:#fff;padding:6px;display:flex;flex-direction:column;align-items:center;gap:4px;}
+.js-memvis-meta { width:100%;display:flex;justify-content:space-between;font-size:0.72rem;color:#666;font-variant-numeric:tabular-nums;}
+.js-memvis { display:block;width:100%;max-width:1024px;height:auto;image-rendering:pixelated;background:#000;border-radius:4px;}
 .input-hint { position:absolute;top:-9px;left:-9px;margin:0;padding:2px 5px;border-radius:999px;border:1px solid #ddd;background:rgba(248,248,248);color:#666;font-size:0.64rem;font-weight:600;line-height:1.2;letter-spacing:0.01em;opacity:0;transform:translateY(-2px);transition:opacity 120ms ease,transform 120ms ease;pointer-events:none;z-index:2;box-shadow:0 0 0 2px #fff;}
 .input-hint::before { content:"i";}
 @container style(--wait_input:1) { .input-hint { opacity:0.92;transform:translateY(0);} }
@@ -2758,6 +2761,10 @@ Please try an up-to-date Chromium-based browser.
 <div class="screen"></div>
 </div>
 </div>
+<div class="js-memvis-frame">
+    <div class="js-memvis-meta"><span>Linear Memory</span><span class="js-memvis-stats">0 cyc</span></div>
+    <canvas class="js-memvis"></canvas>
+</div>
 <div class="kb">
     <input type="checkbox" id="shift-toggle" class="shift-state">
     <div class="input-hint" aria-live="polite"></div>
@@ -2841,11 +2848,79 @@ Please try an up-to-date Chromium-based browser.
         }
     })();
 
+    const jsMemCanvas = document.querySelector(".js-memvis");
+    const jsMemStatsEl = document.querySelector(".js-memvis-stats");
+    const jsMemCols = jsMem.length >= 65536 ? 512 : 128;
+    const jsMemRows = Math.max(1, Math.ceil(jsMem.length / jsMemCols));
+    let jsMemCtx = null;
+    let jsMemImg = null;
+    const jsMemReads = [];
+    const jsMemWrites = [];
+    let jsMemTotalCycles = 0;
+    let jsMemTotalReads = 0;
+    let jsMemTotalWrites = 0;
+    const jsMemStartMs = performance.now();
+    if (jsMemCanvas instanceof HTMLCanvasElement) {
+        jsMemCanvas.width = jsMemCols;
+        jsMemCanvas.height = jsMemRows;
+        jsMemCtx = jsMemCanvas.getContext("2d");
+        if (jsMemCtx) {
+            jsMemImg = jsMemCtx.createImageData(jsMemCols, jsMemRows);
+            const d = jsMemImg.data;
+            for (let i = 0; i < jsMem.length; i++) {
+                const v = jsMem[i];
+                const o = i << 2;
+                d[o] = v; d[o + 1] = v; d[o + 2] = v; d[o + 3] = 255;
+            }
+            for (let i = jsMem.length; i < jsMemCols * jsMemRows; i++) {
+                const o = i << 2;
+                d[o + 3] = 255;
+            }
+            jsMemCtx.putImageData(jsMemImg, 0, 0);
+        }
+    }
+    function renderJsMemVisualizer(pc) {
+        if (!jsMemCtx || !jsMemImg) return;
+        const d = jsMemImg.data;
+        for (let i = 0; i < jsMemReads.length; i++) {
+            const o = jsMemReads[i] << 2;
+            d[o] = 48; d[o + 1] = 170; d[o + 2] = 84;
+        }
+        for (let i = 0; i < jsMemWrites.length; i++) {
+            const o = jsMemWrites[i] << 2;
+            d[o] = 38; d[o + 1] = 112; d[o + 2] = 255;
+        }
+        jsMemCtx.putImageData(jsMemImg, 0, 0);
+        for (let i = 0; i < jsMemReads.length; i++) {
+            const a = jsMemReads[i];
+            const v = jsMem[a];
+            const o = a << 2;
+            d[o] = v; d[o + 1] = v; d[o + 2] = v;
+        }
+        for (let i = 0; i < jsMemWrites.length; i++) {
+            const a = jsMemWrites[i];
+            const v = jsMem[a];
+            const o = a << 2;
+            d[o] = v; d[o + 1] = v; d[o + 2] = v;
+        }
+        jsMemReads.length = 0;
+        jsMemWrites.length = 0;
+        if (jsMemStatsEl) {
+            const secs = Math.max(0.001, (performance.now() - jsMemStartMs) / 1000);
+            const rate = (jsMemTotalCycles / secs).toFixed(1);
+            jsMemStatsEl.textContent = `${jsMemTotalCycles} cyc (${rate}/s) | PC ${pc} | R:${jsMemTotalReads} W:${jsMemTotalWrites}`;
+        }
+    }
+
     function serviceJsMemoryLoads(style) {
         const n = readIntStyle(style, "--jml_n", 0);
         for (let s = 0; s < n; s++) {
             const addr = readIntStyle(style, `--jmla${s}`, -1);
             const val = addr >= 0 && addr < jsMem.length ? jsMem[addr] : 0;
+            if (addr >= 0 && addr < jsMem.length) {
+                jsMemReads.push(addr);
+                jsMemTotalReads += 1;
+            }
             terminalEl.style.setProperty(`--jmlv${s}`, String(val), "important");
         }
     }
@@ -2855,7 +2930,16 @@ Please try an up-to-date Chromium-based browser.
         for (let s = 0; s < n; s++) {
             const addr = readIntStyle(style, `--jmsa${s}`, -1);
             if (addr >= 0 && addr < jsMem.length) {
-                jsMem[addr] = readIntStyle(style, `--jmsv${s}`, 0) & 255;
+                const val = readIntStyle(style, `--jmsv${s}`, 0) & 255;
+                jsMem[addr] = val;
+                jsMemWrites.push(addr);
+                jsMemTotalWrites += 1;
+                if (jsMemImg) {
+                    const o = addr << 2;
+                    jsMemImg.data[o] = val;
+                    jsMemImg.data[o + 1] = val;
+                    jsMemImg.data[o + 2] = val;
+                }
             }
         }
     }
@@ -2891,6 +2975,7 @@ Please try an up-to-date Chromium-based browser.
                 commitJsMemoryStores(cs);
             }
         }
+        jsMemTotalCycles += 1;
     }
 
     function runInstructionBatch(instructionCount) {
@@ -2930,6 +3015,8 @@ Please try an up-to-date Chromium-based browser.
             }
             batchCount += 1;
         } while (batchCount < MAX_BATCH && performance.now() < frameDeadline);
+
+        renderJsMemVisualizer(pc);
 
         if (followScreenBottom) {
             scrollScreenToBottom();
