@@ -765,7 +765,9 @@ fn emit_html_return_falls_back_to_callstack_top_when_cs_load_pc_is_in_prior_cycl
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("style(--_1pc: 2): --sel("));
     // `0 <= sp < N` folds to `sp < N` (inlined from `--lt`), keeping the bounds check.
-    assert!(html.contains("style(--_1pc: 2): --sel(round(down, calc((1 - sign(calc(var(--_1cs_sp) - "));
+    assert!(
+        html.contains("style(--_1pc: 2): --sel(round(down, calc((1 - sign(calc(var(--_1cs_sp) - ")
+    );
     assert!(html.contains("--read_cs(round(down, var(--_1cs_sp) / 32), var(--_1cs_sp))"));
 }
 
@@ -969,9 +971,19 @@ fn emit_html_buckets_large_pc_chains_and_uses_non_inherited_internal_props() {
         })
         .collect();
     let html = emit_program(&prog(1, cycles)).expect("emit should succeed");
-    assert!(html.contains("@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"));
-    assert!(html.contains("@property --r0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"));
-    assert!(html.contains("@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"));
+    assert!(
+        html.contains(
+            "@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"
+        )
+    );
+    assert!(
+        html.contains(
+            "@property --r0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"
+        )
+    );
+    assert!(html.contains(
+        "@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"
+    ));
     assert!(html.contains("--pc_hi: var(--pc_hi_r);"));
     assert!(html.contains("style(--pc_hi: 0)"));
     assert!(html.contains("style(--pc_hi: 1)"));
@@ -993,7 +1005,14 @@ fn emit_html_js_memory_and_rom_lut() {
     let program = exit_prog(
         4,
         vec![
-            Inst8::with_dst(Val8::reg(3), Inst8Kind::LoadMem { base: 0, addr, lane: 0 }),
+            Inst8::with_dst(
+                Val8::reg(3),
+                Inst8Kind::LoadMem {
+                    base: 0,
+                    addr,
+                    lane: 0,
+                },
+            ),
             Inst8::no_dst(Inst8Kind::StoreMem {
                 base: 0,
                 addr,
@@ -1032,7 +1051,14 @@ fn emit_html_fast_pc_id_dispatch_and_write_ports() {
             cycle(
                 0,
                 vec![
-                    Inst8::with_dst(Val8::reg(3), Inst8Kind::LoadMem { base: 0, addr, lane: 0 }),
+                    Inst8::with_dst(
+                        Val8::reg(3),
+                        Inst8Kind::LoadMem {
+                            base: 0,
+                            addr,
+                            lane: 0,
+                        },
+                    ),
                     Inst8::with_dst(Val8::reg(0), Inst8Kind::Sub(Val8::reg(0), Val8::imm(1))),
                 ],
                 Terminator8::Goto(Pc::new(1)),
@@ -1057,7 +1083,9 @@ fn emit_html_fast_pc_id_dispatch_and_write_ports() {
     assert!(html.contains("#p0 {"));
     assert!(html.contains(".c1 > .terminal { animation-play-state: running, paused; }"));
     assert!(
-        html.contains("@property --w0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"),
+        html.contains(
+            "@property --w0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"
+        ),
         "missing --w0 in:\n{html}"
     );
     assert!(html.contains("--rg0: var(--w0);"));

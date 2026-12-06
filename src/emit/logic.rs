@@ -248,14 +248,12 @@ impl<'a> Emitter<'a> {
             let mut addr_counts: HashMap<crate::ir8::Addr, usize> = HashMap::new();
             for op in &cycle.ops {
                 if let Inst8Kind::LoadMem { addr, .. } | Inst8Kind::StoreMem { addr, .. } = op.kind
-                {
-                    if !self.fast_pc
+                    && (!self.fast_pc
                         || (!written_so_far.contains(&addr.lo)
                             && !written_so_far.contains(&addr.hi)
-                            && !written_so_far.contains(&addr.b2))
-                    {
-                        *addr_counts.entry(addr).or_insert(0) += 1;
-                    }
+                            && !written_so_far.contains(&addr.b2)))
+                {
+                    *addr_counts.entry(addr).or_insert(0) += 1;
                 }
                 if self.fast_pc
                     && let Some(dst) = op.dst
@@ -354,9 +352,7 @@ impl<'a> Emitter<'a> {
                                 reg_now.insert(dst.expect_vreg(), e);
                             }
                         } else if let Some(dst) = op.dst
-                            && let Some(at) = addr
-                                .imm_value()
-                                .map(|a| a + *base + u32::from(*lane))
+                            && let Some(at) = addr.imm_value().map(|a| a + *base + u32::from(*lane))
                             && let Some(byte) = self.const_load_expr(at)
                         {
                             // Fixed address: read the cell directly, no
@@ -466,9 +462,15 @@ impl<'a> Emitter<'a> {
                                 };
                                 match lane {
                                     0 => format!("mod(var(--romv{rs}), 256)"),
-                                    1 => format!("mod(round(down, calc(var(--romv{rs}) / 256)), 256)"),
-                                    2 => format!("mod(round(down, calc(var(--romv{rs}) / 65536)), 256)"),
-                                    3 => format!("mod(round(down, calc(var(--romv{rs}) / 16777216)), 256)"),
+                                    1 => format!(
+                                        "mod(round(down, calc(var(--romv{rs}) / 256)), 256)"
+                                    ),
+                                    2 => format!(
+                                        "mod(round(down, calc(var(--romv{rs}) / 65536)), 256)"
+                                    ),
+                                    3 => format!(
+                                        "mod(round(down, calc(var(--romv{rs}) / 16777216)), 256)"
+                                    ),
                                     _ => "0".to_string(),
                                 }
                             };
@@ -1621,11 +1623,7 @@ impl<'a> Emitter<'a> {
         let lo = Self::val_expr(reg_now, addr.lo);
         let hi = Self::val_expr(reg_now, addr.hi);
         let b2 = Self::val_expr(reg_now, addr.b2);
-        Self::push_arm(
-            &mut mb_arms[s],
-            pc,
-            Self::byte_addr_expr(&lo, &hi, &b2, 0),
-        );
+        Self::push_arm(&mut mb_arms[s], pc, Self::byte_addr_expr(&lo, &hi, &b2, 0));
         Some(s)
     }
 

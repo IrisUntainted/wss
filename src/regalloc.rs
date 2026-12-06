@@ -189,11 +189,8 @@ fn graph_color_vregs(
         return (HashMap::new(), 0);
     }
 
-    let vreg_to_idx: HashMap<u16, usize> = all_vregs
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (v, i))
-        .collect();
+    let vreg_to_idx: HashMap<u16, usize> =
+        all_vregs.iter().enumerate().map(|(i, &v)| (v, i)).collect();
 
     let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n];
     let mut copy_partners: Vec<Vec<usize>> = vec![Vec::new(); n];

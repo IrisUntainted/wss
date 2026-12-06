@@ -292,11 +292,7 @@ impl<'a> Emitter<'a> {
         }
         for chunk_idx in &live_idx {
             let chunk_reads = chunked[*chunk_idx];
-            let _ = write!(
-                out,
-                "@function {}_{}(--i) {{ result: if(",
-                func, chunk_idx
-            );
+            let _ = write!(out, "@function {}_{}(--i) {{ result: if(", func, chunk_idx);
             Self::emit_grouped_style_arms(out, chunk_reads);
             out.push_str("else: 0); }\n");
         }
@@ -1211,8 +1207,7 @@ impl<'a> Emitter<'a> {
             out,
             8,
             "   ",
-            (0..self.program.num_vregs)
-                .map(|r| format!(" --_{dst}r{r}: var(--{src}r{r});")),
+            (0..self.program.num_vregs).map(|r| format!(" --_{dst}r{r}: var(--{src}r{r});")),
         );
         for g in 0..self.program.global_init.len() as u32 {
             // TODO(i64): staged global snapshots are currently fixed to 4 byte lanes.

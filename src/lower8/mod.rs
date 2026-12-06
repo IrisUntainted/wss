@@ -6,8 +6,8 @@ use crate::ast::{BinOp, RelOp, UnOp};
 use crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES;
 use crate::ir::{BasicBlock, BlockId, Inst, IrNode, Terminator};
 use crate::ir8::{
-    BasicBlock8, BoolNary8, BuiltinId, CallTarget, Cmp32Op, Inst8, Inst8Kind, Ir8Program,
-    Pc, Terminator8, TrapCode, VREG_START, Val8, ValueWords, Word,
+    BasicBlock8, BoolNary8, BuiltinId, CallTarget, Cmp32Op, Inst8, Inst8Kind, Ir8Program, Pc,
+    Terminator8, TrapCode, VREG_START, Val8, ValueWords, Word,
 };
 use crate::module::{ConstInit, IrFuncBody, IrModule};
 
@@ -1154,9 +1154,7 @@ mod tests {
     #[test]
     fn lower8_reject_memory_larger_than_addressing_limit() {
         let mut module = mk_single_main_module(mk_trivial_main_block());
-        module.set_num_pages(
-            u64::from(crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES / 65536) + 1,
-        );
+        module.set_num_pages(u64::from(crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES / 65536) + 1);
         assert_lower8_error_contains(
             &module,
             crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES,
@@ -1200,12 +1198,7 @@ mod tests {
             vec![
                 Inst::I32Const(0),
                 Inst::I32Const(0),
-                st(
-                    16,
-                    crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES - 1,
-                    0,
-                    1,
-                ),
+                st(16, crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES - 1, 0, 1),
             ],
             ret(0),
         ));

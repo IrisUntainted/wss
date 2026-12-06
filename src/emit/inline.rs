@@ -714,15 +714,14 @@ fn build_live_reg_map(support: &Doc) -> HashMap<usize, usize> {
                     && let Body::Decls(decls) = &fr.body
                 {
                     for di in decls {
-                        if let DeclItem::Decl(d) = di {
-                            if let Some(r) = d
+                        if let DeclItem::Decl(d) = di
+                            && let Some(r) = d
                                 .name
                                 .strip_prefix("--_0r")
                                 .or_else(|| d.name.strip_prefix("--_2r"))
                                 .and_then(|s| s.parse::<usize>().ok())
-                            {
-                                live_regs.insert(r);
-                            }
+                        {
+                            live_regs.insert(r);
                         }
                     }
                 }
@@ -816,7 +815,11 @@ fn reg_lane_expr(g: usize, lane: usize) -> Node {
     }
 }
 
-fn count_r2_uses(node: &Node, counts: &mut BTreeMap<usize, usize>, style_used: &mut HashSet<usize>) {
+fn count_r2_uses(
+    node: &Node,
+    counts: &mut BTreeMap<usize, usize>,
+    style_used: &mut HashSet<usize>,
+) {
     match node {
         Node::Var { name, fallback } => {
             if let Some(k) = parse_r2_idx(name) {
@@ -1282,7 +1285,11 @@ fn is_cheap_branch(node: &Node) -> bool {
         Node::Sum(terms) => terms.iter().all(|t| is_cheap_branch(&t.node)),
         Node::Product(xs) | Node::List { items: xs, .. } => xs.iter().all(is_cheap_branch),
         Node::MathFn { args, .. } => args.iter().all(is_cheap_branch),
-        Node::Fn { .. } | Node::If { .. } | Node::Style { .. } | Node::Or(_) | Node::Raw(_)
+        Node::Fn { .. }
+        | Node::If { .. }
+        | Node::Style { .. }
+        | Node::Or(_)
+        | Node::Raw(_)
         | Node::Invalid => false,
     }
 }

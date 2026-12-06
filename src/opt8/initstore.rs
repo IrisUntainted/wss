@@ -117,7 +117,7 @@ pub(super) fn drop_initial_stores(prog: &mut Ir8Program) {
                     None => m = Modified::All,
                 },
                 Inst8Kind::MemInc32 { base, addr, .. } => match addr.imm_value() {
-                    Some(a) => (0..4).for_each(|j| m.insert(a + u32::from(base) + j)),
+                    Some(a) => (0..4).for_each(|j| m.insert(a + base + j)),
                     None => m = Modified::All,
                 },
                 _ => {}

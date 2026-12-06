@@ -23,7 +23,13 @@ struct PendingCycle {
 }
 
 impl PendingCycle {
-    fn can_append(&self, inst: &Inst8, profile: InstProfile, max_ops: usize, max_complexity: usize) -> bool {
+    fn can_append(
+        &self,
+        inst: &Inst8,
+        profile: InstProfile,
+        max_ops: usize,
+        max_complexity: usize,
+    ) -> bool {
         !self.ops.is_empty()
             && !profile.is_getchar
             && (!profile.is_store_mem || self.mem_store_count < SCHEDULE_MAX_STORE_MEM_PER_CYCLE)
@@ -362,7 +368,9 @@ fn schedule_block_ops_with_limits(
             ready
                 .iter()
                 .enumerate()
-                .filter(|&(_, &i)| current.can_append(&insts[i], profiles[i], max_ops, max_complexity))
+                .filter(|&(_, &i)| {
+                    current.can_append(&insts[i], profiles[i], max_ops, max_complexity)
+                })
                 .max_by_key(|&(_, &i)| (height[i], std::cmp::Reverse(i)))
                 .map(|(idx, _)| idx)
         };
@@ -518,12 +526,10 @@ fn effect_conflict(a: &Inst8Kind, b: &Inst8Kind, reads_need_order: bool) -> bool
 
 fn mem_access(kind: &Inst8Kind) -> Option<(bool, Addr, u32)> {
     match kind {
-        Inst8Kind::LoadMem { base, addr, lane } => {
-            Some((false, *addr, u32::from(*base) + u32::from(*lane)))
-        }
+        Inst8Kind::LoadMem { base, addr, lane } => Some((false, *addr, (*base) + u32::from(*lane))),
         Inst8Kind::StoreMem {
             base, addr, lane, ..
-        } => Some((true, *addr, u32::from(*base) + u32::from(*lane))),
+        } => Some((true, *addr, (*base) + u32::from(*lane))),
         _ => None,
     }
 }
@@ -963,15 +969,18 @@ mod tests {
     #[test]
     fn schedule_fast_pc_chains_alu_dag_and_breaks_on_js_load_dep() {
         let a = addr();
-        let insts = vec![
-            sub(1, 0, 1),
-            sub(2, 1, 2),
-            sub(3, 2, 3),
-            st(0, a, 0, 3),
-        ];
-        let cycles =
-            super::schedule_block_ops_fast_pc(&insts, &Terminator8::Exit { val: None }, true, false);
-        assert_eq!(cycles.len(), 1, "4-op RAW ALU+store chain should pack into 1 cycle");
+        let insts = vec![sub(1, 0, 1), sub(2, 1, 2), sub(3, 2, 3), st(0, a, 0, 3)];
+        let cycles = super::schedule_block_ops_fast_pc(
+            &insts,
+            &Terminator8::Exit { val: None },
+            true,
+            false,
+        );
+        assert_eq!(
+            cycles.len(),
+            1,
+            "4-op RAW ALU+store chain should pack into 1 cycle"
+        );
         assert_eq!(cycles[0].len(), 4);
 
         let load_dep = vec![
@@ -979,8 +988,12 @@ mod tests {
             ld(20, 0, Addr::new(r(10), r(11)), 0),
             sub(21, 20, 1),
         ];
-        let cycles =
-            super::schedule_block_ops_fast_pc(&load_dep, &Terminator8::Exit { val: None }, true, false);
+        let cycles = super::schedule_block_ops_fast_pc(
+            &load_dep,
+            &Terminator8::Exit { val: None },
+            true,
+            false,
+        );
         assert_eq!(
             cycles.len(),
             2,

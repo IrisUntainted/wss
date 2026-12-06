@@ -903,27 +903,25 @@ impl<'a> Emitter<'a> {
                     cont,
                     callee_arg_vregs,
                     ..
-                } => {
-                    match callee_entry {
-                        CallTarget::Pc(pc) => {
-                            push_pc(*pc);
-                            push_pc(*cont);
-                            for w in callee_arg_vregs {
-                                for b in w.bytes() {
-                                    if let Val8::VReg(r) = b {
-                                        defs[i].insert(r);
-                                    }
+                } => match callee_entry {
+                    CallTarget::Pc(pc) => {
+                        push_pc(*pc);
+                        push_pc(*cont);
+                        for w in callee_arg_vregs {
+                            for b in w.bytes() {
+                                if let Val8::VReg(r) = b {
+                                    defs[i].insert(r);
                                 }
                             }
                         }
-                        CallTarget::Builtin(_) => {
-                            push_pc(*cont);
-                            for r in 0..4u16 {
-                                defs[i].insert(r);
-                            }
+                    }
+                    CallTarget::Builtin(_) => {
+                        push_pc(*cont);
+                        for r in 0..4u16 {
+                            defs[i].insert(r);
                         }
                     }
-                }
+                },
                 Terminator8::Return { val } => {
                     succs[i].extend_from_slice(&all_cont_idxs);
                     if let Some(vw) = val {

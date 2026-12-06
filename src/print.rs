@@ -3,8 +3,7 @@ use std::fmt::Write;
 use crate::ast::{AstRef, BinOp, Node, RelOp, UnOp};
 use crate::ir::{BasicBlock, Inst, IrNode, Terminator};
 use crate::ir8::{
-    BoolNary8, BuiltinId, CallTarget, Inst8Kind, Ir8Program, Pc, Terminator8, TrapCode,
-    Val8, Word,
+    BoolNary8, BuiltinId, CallTarget, Inst8Kind, Ir8Program, Pc, Terminator8, TrapCode, Val8, Word,
 };
 use crate::module::{AstFuncBody, AstModule, ConstInit, HostFn, IrFuncBody, IrModule};
 
