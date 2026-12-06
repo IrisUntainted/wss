@@ -394,8 +394,8 @@ fn emit_html_memory_visualizer_tracks_read_and_write_slots() {
         // snapshot, which already holds this cycle's stores.
         "style(--i: 0): var(--_2m000, 0)",
         // The visualizer reads the execute snapshot: cells have no declaration.
-        "hsl(0 0% calc(mod(round(down, calc(var(--_0m000) / 256)), 256) * 100% / 255))",
-        "hsl(0 0% calc(mod(var(--_0m000), 256) * 100% / 255))",
+        "hsl(0 0% calc(mod(round(down, calc(var(--_0m000, 0) / 256)), 256) * 100% / 255))",
+        "hsl(0 0% calc(mod(var(--_0m000, 0), 256) * 100% / 255))",
     ] {
         assert!(html.contains(s), "missing {s} in:\n{html}");
     }
@@ -971,7 +971,7 @@ fn emit_html_buckets_large_pc_chains_and_uses_non_inherited_internal_props() {
     let html = emit_program(&prog(1, cycles)).expect("emit should succeed");
     assert!(html.contains("@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"));
     assert!(html.contains("@property --r0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"));
-    assert!(html.contains("@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"));
+    assert!(html.contains("@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"));
     assert!(html.contains("--pc_hi: var(--pc_hi_r);"));
     assert!(html.contains("style(--pc_hi: 0)"));
     assert!(html.contains("style(--pc_hi: 1)"));

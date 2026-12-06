@@ -63,6 +63,16 @@ impl<'a> Emitter<'a> {
         // unregistered: every value they take is already an integer token, so
         // unregistered properties skip typed parse/serialize on both assignment
         // and `style()` comparison.
+        let has_vis = self
+            .features
+            .intersects(TemplateFeatures::MEM_VISUALIZER | TemplateFeatures::CS_VISUALIZER);
+        let pv = |name: String, init: i64| {
+            if has_vis {
+                Self::prop(name, init)
+            } else {
+                Self::prop_local(name, init)
+            }
+        };
         if self.max_mem_store_slots > 0 {
             if self.uses_mem_inc {
                 for (n, v) in [("--mik", -1), ("--mio", 0), ("--mid", 0)] {
@@ -84,8 +94,8 @@ impl<'a> Emitter<'a> {
                 (0..self.max_mem_store_slots).flat_map(|s| {
                     ["", "b"].into_iter().flat_map(move |b| {
                         [
-                            Self::prop_local(format!("--mta{s}{b}"), -1),
-                            Self::prop_local(format!("--mtp{s}{b}"), -1),
+                            pv(format!("--mta{s}{b}"), -1),
+                            pv(format!("--mtp{s}{b}"), -1),
                         ]
                     })
                 }),
@@ -103,13 +113,19 @@ impl<'a> Emitter<'a> {
                     "",
                     (0..self.max_cs_store_slots).flat_map(|s| {
                         [
-                            ("--ctl", -1),
-                            ("--cth", -1),
-                            ("--cvl", 0),
-                            ("--cvh", 0),
-                            ("--ctp", -1),
+                            ("--ctl", -1, true),
+                            ("--cth", -1, true),
+                            ("--cvl", 0, false),
+                            ("--cvh", 0, false),
+                            ("--ctp", -1, true),
                         ]
-                        .map(|(k, v)| Self::prop_local(format!("{k}{s}"), v))
+                        .map(|(k, v, vis)| {
+                            if vis {
+                                pv(format!("{k}{s}"), v)
+                            } else {
+                                Self::prop_local(format!("{k}{s}"), v)
+                            }
+                        })
                     }),
                 );
             }

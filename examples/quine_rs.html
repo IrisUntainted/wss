@@ -261,6 +261,18 @@ Please try an up-to-date Chromium-based browser.
 
 
 
+    const KB_SHIFT_MAP = {
+        96: 126, 49: 33, 50: 64, 51: 35, 52: 36, 53: 37, 54: 94, 55: 38,
+        56: 42, 57: 40, 48: 41, 45: 95, 61: 43, 91: 123, 93: 125, 92: 124,
+        59: 58, 39: 34, 44: 60, 46: 62, 47: 63,
+    };
+    function decodeVirtualKey(dataKey, shifted) {
+        if (!shifted) return dataKey;
+        if (dataKey >= 97 && dataKey <= 122) return dataKey - 32;
+        return KB_SHIFT_MAP[dataKey] != null ? KB_SHIFT_MAP[dataKey] : dataKey;
+    }
+
+
     function scheduleAnimation() {
         if (animationPending || halted) return;
         animationPending = true;
@@ -331,8 +343,72 @@ Please try an up-to-date Chromium-based browser.
     }
 
 
+    function initializeJsKeyboard() {
+        const kbEl = document.querySelector(".kb");
+        const shiftToggle = document.getElementById("shift-toggle");
+        let heldByPointer = false;
+        let heldByKey = false;
+        const setLiveKey = (code) => {
+            if (code == null) {
+                clkEl.style.removeProperty("--kb");
+            } else {
+                clkEl.style.setProperty("--kb", String(code), "important");
+            }
+        };
+        const clearPointerKey = () => {
+            if (!heldByPointer) return;
+            heldByPointer = false;
+            if (!heldByKey) setLiveKey(null);
+        };
+        if (kbEl) {
+            kbEl.addEventListener("pointerdown", (event) => {
+                if (halted) return;
+                if (!(event.target instanceof Element)) return;
+                const keyEl = event.target.closest(".key[data-key]");
+                if (!keyEl) return;
+                const dataKey = Number.parseInt(keyEl.getAttribute("data-key"), 10);
+                if (!Number.isFinite(dataKey)) return;
+                const code = decodeVirtualKey(dataKey, !!(shiftToggle && shiftToggle.checked));
+                heldByPointer = true;
+                setLiveKey(code);
+                event.preventDefault();
+            });
+            window.addEventListener("pointerup", clearPointerKey);
+            window.addEventListener("pointercancel", clearPointerKey);
+        }
+        window.addEventListener("keydown", (event) => {
+            if (halted || event.ctrlKey || event.metaKey || event.altKey) return;
+            const tag = event.target instanceof Element ? event.target.tagName : "";
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+            let code = null;
+            if (event.key === "Enter") code = 10;
+            else if (event.key === "Backspace") code = 8;
+            else if (event.key === "Tab") code = 9;
+            else if (event.key === "Escape") code = 27;
+            else if (event.key.length === 1) {
+                const cp = event.key.charCodeAt(0);
+                if (cp >= 32 && cp <= 126) code = cp;
+            }
+            if (code == null) return;
+            heldByKey = true;
+            setLiveKey(code);
+            event.preventDefault();
+        });
+        window.addEventListener("keyup", () => {
+            if (!heldByKey) return;
+            heldByKey = false;
+            if (!heldByPointer) setLiveKey(null);
+        });
+        window.addEventListener("blur", () => {
+            heldByPointer = false;
+            heldByKey = false;
+            setLiveKey(null);
+        });
+    }
+
     clkEl.style.setProperty("--clk", "0", "important");
     scrollScreenToBottom();
+    initializeJsKeyboard();
     scheduleAnimation();
 })();
 </script>

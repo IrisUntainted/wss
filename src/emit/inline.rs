@@ -1093,7 +1093,7 @@ pub(super) fn bucket_pc_dispatches(logic: &mut Doc, props_css: &mut String) {
         return;
     }
     props_css.push_str(
-        "@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: false; }\n",
+        "@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: true; }\n",
     );
     let hi_decls = crate::css::parse_doc(
         " --pc_hi_r: round(down, calc(var(--_1pc) / 32));\n --pc_hi: var(--pc_hi_r);\n",

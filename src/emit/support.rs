@@ -504,7 +504,7 @@ impl<'a> Emitter<'a> {
                 }
                 let name = Self::shadow_name(0, &names[i / 2]);
                 let half = if i % 2 == 0 { "--mlo" } else { "--mhi" };
-                let byte = format!("{}(var({}))", half, name);
+                let byte = format!("{}(var({}, 0))", half, name);
                 format!("{}px {}px {}", x, y, Self::vis_gray(&byte))
             })
             .collect()
