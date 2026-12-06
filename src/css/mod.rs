@@ -11,7 +11,7 @@ pub use doc::{
     Body, Decl, DeclItem, Doc, Item, Prelude, count_custom_names, count_refs, count_refs_in_text,
     dce, fold_doc, inline_single_use, parse_doc, print_doc, rename_custom_names, scrub_verbatim,
 };
-pub(crate) use doc::{is_custom_name_cont, is_custom_name_start};
+pub(crate) use doc::{is_custom_name_cont, is_custom_name_start, skip_css_comment};
 pub use fold::fold;
 pub(crate) use fold::is_register_name;
 pub use opt::{parse_registrations, propagate_state_facts};

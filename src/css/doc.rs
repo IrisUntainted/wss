@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use super::Node;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,26 +239,28 @@ fn is_css_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
-/// Length of the comment opening `s`, if `s` starts with one.
-fn comment_len(s: &str) -> Option<usize> {
-    let rest = s.strip_prefix("/*")?;
-    Some(rest.find("*/").map_or(s.len(), |i| i + 4))
-}
-
-/// Splits leading whitespace and comments off `s`.
 fn split_leading_trivia(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
     let mut i = 0;
     loop {
         let rest = &s[i..];
         let ws = rest.len() - rest.trim_start_matches(is_css_space).len();
         if ws > 0 {
             i += ws;
-        } else if let Some(n) = comment_len(rest) {
-            i += n;
+        } else if rest.starts_with("/*") {
+            i = skip_css_comment(bytes, i);
         } else {
             return s.split_at(i);
         }
     }
+}
+
+pub(crate) fn skip_css_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        i += 1;
+    }
+    (i + 2).min(bytes.len())
 }
 
 fn trim_pads(s: &str) -> (&str, &str, &str) {
@@ -352,16 +356,11 @@ fn parse_function_head(s: &str) -> Option<FunctionHead> {
 
 fn classify_body(prelude: &Prelude, inner: &str) -> Body {
     if matches!(prelude, Prelude::Keyframes(_) | Prelude::Container(_))
-        || contains_top_level_brace(inner)
+        || any_unquoted(inner, |b, depth| b == b'{' && depth == 0)
     {
-        let mut p = DocParser::new(inner);
-        return Body::Nested(p.parse_items_to_end());
+        return Body::Nested(DocParser::new(inner).parse_items_to_end());
     }
     Body::Decls(parse_decl_items(inner))
-}
-
-fn contains_top_level_brace(s: &str) -> bool {
-    any_unquoted(s, |b, depth| b == b'{' && depth == 0)
 }
 
 /// Whether `pred` holds for some byte of `s` outside string literals,
@@ -564,161 +563,98 @@ fn print_rule(r: &Rule, out: &mut String) {
 // Reference counting + DCE
 // =====================================================================
 
-use std::collections::HashMap;
-
-/// Pre-order traversal of every node reachable from `node`. The
-/// callback observes each node before recursion descends into its
-/// children. Shared by every read-only value walker in this module —
-/// the recursion shape (which variants carry children, in what order)
-/// only lives here.
-fn visit_value(node: &Node, visit: &mut impl FnMut(&Node)) {
-    visit(node);
-    match node {
-        Node::Int(_)
-        | Node::Raw(_)
-        | Node::Invalid
-        | Node::Ident(_)
-        | Node::Str(_)
-        | Node::Dim { .. }
-        | Node::Hash(_) => {}
-        Node::Style { value, .. } => visit_value(value, visit),
-        Node::List { items, .. } => {
-            for item in items {
-                visit_value(item, visit);
-            }
-        }
-        Node::Var { fallback, .. } => {
-            if let Some(fb) = fallback {
-                visit_value(fb, visit);
-            }
-        }
-        Node::Calc(inner) | Node::Paren(inner) => visit_value(inner, visit),
-        Node::MathFn { args, .. } | Node::Fn { args, .. } => {
-            for a in args {
-                visit_value(a, visit);
-            }
-        }
-        Node::Sum(terms) => {
-            for t in terms {
-                visit_value(&t.node, visit);
-            }
-        }
-        Node::Product(factors) => {
-            for f in factors {
-                visit_value(f, visit);
-            }
-        }
-        Node::Div(l, r) => {
-            visit_value(l, visit);
-            visit_value(r, visit);
-        }
-        Node::If { arms, default } => {
-            for arm in arms {
-                visit_value(&arm.cond, visit);
-                visit_value(&arm.value, visit);
-            }
-            visit_value(default, visit);
-        }
-        Node::Or(conds) => {
-            for c in conds {
-                visit_value(c, visit);
-            }
-        }
-    }
-}
-
-pub(super) fn visit_value_mut(node: &mut Node, visit: &mut impl FnMut(&mut Node)) {
-    visit(node);
-    match node {
-        Node::Int(_)
-        | Node::Raw(_)
-        | Node::Invalid
-        | Node::Ident(_)
-        | Node::Str(_)
-        | Node::Dim { .. }
-        | Node::Hash(_) => {}
-        Node::Style { value, .. } => visit_value_mut(value, visit),
-        Node::List { items, .. } => {
-            for item in items {
-                visit_value_mut(item, visit);
-            }
-        }
-        Node::Var { fallback, .. } => {
-            if let Some(fb) = fallback {
-                visit_value_mut(fb, visit);
-            }
-        }
-        Node::Calc(inner) | Node::Paren(inner) => visit_value_mut(inner, visit),
-        Node::MathFn { args, .. } | Node::Fn { args, .. } => {
-            for a in args {
-                visit_value_mut(a, visit);
-            }
-        }
-        Node::Sum(terms) => {
-            for t in terms {
-                visit_value_mut(&mut t.node, visit);
-            }
-        }
-        Node::Product(factors) => {
-            for f in factors {
-                visit_value_mut(f, visit);
-            }
-        }
-        Node::Div(l, r) => {
-            visit_value_mut(l, visit);
-            visit_value_mut(r, visit);
-        }
-        Node::If { arms, default } => {
-            for arm in arms {
-                visit_value_mut(&mut arm.cond, visit);
-                visit_value_mut(&mut arm.value, visit);
-            }
-            visit_value_mut(default, visit);
-        }
-        Node::Or(conds) => {
-            for c in conds {
-                visit_value_mut(c, visit);
-            }
-        }
-    }
-}
-
-pub fn count_refs(doc: &Doc) -> HashMap<String, usize> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    walk_items(&doc.items, &mut counts);
-    counts
-}
-
-fn walk_items(items: &[Item], counts: &mut HashMap<String, usize>) {
-    for item in items {
-        match item {
-            Item::Rule(r) => walk_rule(r, counts),
-            Item::Decl(d) => walk_value(&d.value, counts),
-            Item::Verbatim(s) => count_refs_in_text(s, counts),
-        }
-    }
-}
-
-fn walk_rule(rule: &Rule, counts: &mut HashMap<String, usize>) {
-    if let Prelude::Container(cond) = &rule.prelude {
-        walk_value(cond, counts);
-    }
-    match &rule.body {
-        Body::Decls(items) => {
-            for di in items {
-                if let DeclItem::Decl(d) = di {
-                    walk_value(&d.value, counts);
+macro_rules! visit_node_impl {
+    ($vis:vis fn $name:ident $(, $mut_kw:tt)?) => {
+        $vis fn $name(node: & $($mut_kw)? Node, visit: &mut impl FnMut(& $($mut_kw)? Node)) {
+            visit(node);
+            match node {
+                Node::Int(_)
+                | Node::Raw(_)
+                | Node::Invalid
+                | Node::Ident(_)
+                | Node::Str(_)
+                | Node::Dim { .. }
+                | Node::Hash(_)
+                | Node::Var { fallback: None, .. } => {}
+                Node::Style { value, .. }
+                | Node::Calc(value)
+                | Node::Paren(value)
+                | Node::Var { fallback: Some(value), .. } => $name(value, visit),
+                Node::List { items: xs, .. }
+                | Node::MathFn { args: xs, .. }
+                | Node::Fn { args: xs, .. }
+                | Node::Product(xs)
+                | Node::Or(xs) => {
+                    for x in xs {
+                        $name(x, visit);
+                    }
+                }
+                Node::Sum(terms) => {
+                    for t in terms {
+                        $name(& $($mut_kw)? t.node, visit);
+                    }
+                }
+                Node::Div(l, r) => {
+                    $name(l, visit);
+                    $name(r, visit);
+                }
+                Node::If { arms, default } => {
+                    for arm in arms {
+                        $name(& $($mut_kw)? arm.cond, visit);
+                        $name(& $($mut_kw)? arm.value, visit);
+                    }
+                    $name(default, visit);
                 }
             }
         }
-        Body::Nested(items) => walk_items(items, counts),
+    };
+}
+
+visit_node_impl!(fn visit_value);
+visit_node_impl!(pub(super) fn visit_value_mut, mut);
+
+pub fn count_refs(doc: &Doc) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    walk_items_with(&doc.items, false, &mut |name_or_text, node| match node {
+        Some(v) => walk_value(v, &mut counts),
+        None => count_refs_in_text(name_or_text, &mut counts),
+    });
+    counts
+}
+
+fn walk_items_with(
+    items: &[Item],
+    decl_verbatim: bool,
+    visit: &mut impl FnMut(&str, Option<&Node>),
+) {
+    for item in items {
+        match item {
+            Item::Verbatim(s) => visit(s, None),
+            Item::Decl(d) => visit(&d.name, Some(&d.value)),
+            Item::Rule(r) => {
+                if let Prelude::Container(cond) = &r.prelude {
+                    visit("", Some(cond));
+                }
+                match &r.body {
+                    Body::Decls(decls) => {
+                        for di in decls {
+                            match di {
+                                DeclItem::Decl(d) => visit(&d.name, Some(&d.value)),
+                                DeclItem::Verbatim(s) if decl_verbatim => visit(s, None),
+                                DeclItem::Verbatim(_) => {}
+                            }
+                        }
+                    }
+                    Body::Nested(nested) => walk_items_with(nested, decl_verbatim, visit),
+                }
+            }
+        }
     }
 }
 
 fn walk_value(node: &Node, counts: &mut HashMap<String, usize>) {
     visit_value(node, &mut |n| match n {
-        Node::Var { name, .. } => bump_ref(counts, name),
-        Node::Style { prop, .. } => bump_ref(counts, prop),
+        Node::Var { name, .. } | Node::Style { prop: name, .. } => bump_ref(counts, name),
         Node::Raw(s) => count_refs_in_text(s, counts),
         _ => {}
     });
@@ -730,69 +666,45 @@ fn bump_ref(counts: &mut HashMap<String, usize>, full_name: &str) {
 }
 
 pub fn dce(doc: &mut Doc, seed_refs: &HashMap<String, usize>) -> usize {
-    let mut total = 0usize;
+    let mut total = 0;
     loop {
         let mut refs = count_refs(doc);
         for (k, v) in seed_refs {
             *refs.entry(k.clone()).or_insert(0) += v;
         }
-        let dropped = drop_dead_in_items(&mut doc.items, &refs);
+        let dropped = retain_decls(&mut doc.items, true, &mut |d| {
+            d.name
+                .strip_prefix("--")
+                .is_none_or(|k| refs.get(k).copied().unwrap_or(0) > 0)
+        });
         if dropped == 0 {
-            break;
+            return total;
         }
         total += dropped;
     }
-    total
 }
 
-fn drop_dead_in_items(items: &mut Vec<Item>, refs: &HashMap<String, usize>) -> usize {
-    let mut dropped = 0usize;
-    items.retain(|item| {
-        let Item::Decl(d) = item else {
-            return true;
-        };
-        let Some(key) = d.name.strip_prefix("--") else {
-            return true;
-        };
-        let count = refs.get(key).copied().unwrap_or(0);
-        if count == 0 {
-            dropped += 1;
-            false
-        } else {
-            true
-        }
-    });
-    for item in items.iter_mut() {
+fn retain_decls(
+    items: &mut Vec<Item>,
+    skip_scoped: bool,
+    keep: &mut impl FnMut(&Decl) -> bool,
+) -> usize {
+    let before = items.len();
+    items.retain(|item| !matches!(item, Item::Decl(d) if !keep(d)));
+    let mut dropped = before - items.len();
+    for item in items {
         if let Item::Rule(r) = item {
-            dropped += drop_dead_in_rule(r, refs);
-        }
-    }
-    dropped
-}
-
-fn drop_dead_in_rule(rule: &mut Rule, refs: &HashMap<String, usize>) -> usize {
-    let mut dropped = 0usize;
-    let scoped = rule.prelude.is_function() || rule.prelude.is_property();
-    match &mut rule.body {
-        Body::Decls(items) if !scoped => {
-            items.retain(|di| {
-                let DeclItem::Decl(d) = di else {
-                    return true;
-                };
-                let Some(key) = d.name.strip_prefix("--") else {
-                    return true;
-                };
-                let count = refs.get(key).copied().unwrap_or(0);
-                if count == 0 {
-                    dropped += 1;
-                    false
-                } else {
-                    true
+            let scoped = skip_scoped && (r.prelude.is_function() || r.prelude.is_property());
+            match &mut r.body {
+                Body::Decls(decls) if !scoped => {
+                    let b = decls.len();
+                    decls.retain(|di| !matches!(di, DeclItem::Decl(d) if !keep(d)));
+                    dropped += b - decls.len();
                 }
-            });
+                Body::Nested(inner) => dropped += retain_decls(inner, skip_scoped, keep),
+                _ => {}
+            }
         }
-        Body::Nested(items) => dropped += drop_dead_in_items(items, refs),
-        _ => {}
     }
     dropped
 }
@@ -820,92 +732,35 @@ pub fn inline_single_use(doc: &mut Doc, seed_refs: &HashMap<String, usize>) -> u
         *total_refs.entry(k.clone()).or_insert(0) += v;
     }
 
-    let mut candidates: HashMap<String, Node> = HashMap::new();
+    let mut candidates = HashMap::new();
     collect_inline_candidates(&doc.items, &total_refs, &var_refs, &mut candidates);
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let names: std::collections::HashSet<String> = candidates.keys().cloned().collect();
+    let names: HashSet<String> = candidates.keys().cloned().collect();
     candidates.retain(|_, v| !value_references_any(v, &names));
     if candidates.is_empty() {
         return 0;
     }
 
-    let mut substituted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut substituted = HashSet::new();
     substitute_in_items(&mut doc.items, &candidates, &mut substituted);
-    drop_inlined(&mut doc.items, &substituted);
+    retain_decls(&mut doc.items, false, &mut |d| {
+        !substituted.contains(d.name.strip_prefix("--").unwrap_or(&d.name))
+    });
     substituted.len()
 }
 
 fn count_var_and_text_refs(doc: &Doc) -> (HashMap<String, usize>, HashMap<String, usize>) {
-    let mut var_refs = HashMap::new();
-    let mut text_refs = HashMap::new();
-    walk_items_var_text(&doc.items, &mut var_refs, &mut text_refs);
-    (var_refs, text_refs)
-}
-
-fn walk_items_var_text(
-    items: &[Item],
-    var_refs: &mut HashMap<String, usize>,
-    text_refs: &mut HashMap<String, usize>,
-) {
-    for item in items {
-        match item {
-            Item::Rule(r) => walk_rule_var_text(r, var_refs, text_refs),
-            Item::Decl(d) => walk_decl_var_text(d, var_refs, text_refs),
-            Item::Verbatim(s) => count_refs_in_text(s, text_refs),
-        }
-    }
-}
-
-fn walk_rule_var_text(
-    rule: &Rule,
-    var_refs: &mut HashMap<String, usize>,
-    text_refs: &mut HashMap<String, usize>,
-) {
-    if let Prelude::Container(cond) = &rule.prelude {
-        walk_value(cond, text_refs);
-    }
-    match &rule.body {
-        Body::Decls(items) => {
-            for di in items {
-                match di {
-                    DeclItem::Verbatim(s) => count_refs_in_text(s, text_refs),
-                    DeclItem::Decl(d) => walk_decl_var_text(d, var_refs, text_refs),
-                }
-            }
-        }
-        Body::Nested(items) => walk_items_var_text(items, var_refs, text_refs),
-    }
-}
-
-/// Only custom-property values take inlined values: the emitter chunks long
-/// standard-property values (the visualizers' `box-shadow` lists) into
-/// custom properties on purpose.
-fn walk_decl_var_text(
-    d: &Decl,
-    var_refs: &mut HashMap<String, usize>,
-    text_refs: &mut HashMap<String, usize>,
-) {
-    if d.name.starts_with("--") {
-        walk_value_var_text(&d.value, var_refs, text_refs);
-    } else {
-        walk_value(&d.value, text_refs);
-    }
-}
-
-fn walk_value_var_text(
-    node: &Node,
-    var_refs: &mut HashMap<String, usize>,
-    text_refs: &mut HashMap<String, usize>,
-) {
-    visit_value(node, &mut |n| match n {
-        Node::Var { name, .. } => bump_ref(var_refs, name),
-        Node::Style { prop, .. } => bump_ref(text_refs, prop),
-        Node::Raw(s) => count_refs_in_text(s, text_refs),
-        _ => {}
+    let (mut var_refs, mut text_refs) = (HashMap::new(), HashMap::new());
+    walk_items_with(&doc.items, true, &mut |name_or_text, node| match node {
+        None => count_refs_in_text(name_or_text, &mut text_refs),
+        Some(v) if name_or_text.starts_with("--") => visit_value(v, &mut |n| match n {
+            Node::Var { name, .. } => bump_ref(&mut var_refs, name),
+            Node::Style { prop, .. } => bump_ref(&mut text_refs, prop),
+            Node::Raw(s) => count_refs_in_text(s, &mut text_refs),
+            _ => {}
+        }),
+        Some(v) => walk_value(v, &mut text_refs),
     });
+    (var_refs, text_refs)
 }
 
 fn collect_inline_candidates(
@@ -914,63 +769,42 @@ fn collect_inline_candidates(
     var_refs: &HashMap<String, usize>,
     candidates: &mut HashMap<String, Node>,
 ) {
+    let consider = |d: &Decl, candidates: &mut HashMap<String, Node>| {
+        if let Some(key) = d.name.strip_prefix("--")
+            && total_refs.get(key).copied() == Some(1)
+            && var_refs.get(key).copied() == Some(1)
+            && !matches!(&d.value, Node::Var { fallback: None, .. })
+        {
+            candidates.insert(key.to_string(), d.value.clone());
+        }
+    };
     for item in items {
         match item {
-            Item::Decl(d) => consider_candidate(d, total_refs, var_refs, candidates),
-            Item::Rule(r) => collect_in_rule(r, total_refs, var_refs, candidates),
-            Item::Verbatim(_) => {}
-        }
-    }
-}
-
-fn collect_in_rule(
-    rule: &Rule,
-    total_refs: &HashMap<String, usize>,
-    var_refs: &HashMap<String, usize>,
-    candidates: &mut HashMap<String, Node>,
-) {
-    // Keyframe values are latched snapshots: inlining one into its reader
-    // would read the live value instead.
-    let p = &rule.prelude;
-    if p.is_function() || p.is_property() || p.is_keyframes() {
-        return;
-    }
-    match &rule.body {
-        Body::Decls(items) => {
-            for di in items {
-                if let DeclItem::Decl(d) = di {
-                    consider_candidate(d, total_refs, var_refs, candidates);
+            Item::Decl(d) => consider(d, candidates),
+            Item::Rule(r)
+                if !(r.prelude.is_function()
+                    || r.prelude.is_property()
+                    || r.prelude.is_keyframes()) =>
+            {
+                match &r.body {
+                    Body::Decls(decls) => {
+                        for di in decls {
+                            if let DeclItem::Decl(d) = di {
+                                consider(d, candidates);
+                            }
+                        }
+                    }
+                    Body::Nested(inner) => {
+                        collect_inline_candidates(inner, total_refs, var_refs, candidates);
+                    }
                 }
             }
+            _ => {}
         }
-        Body::Nested(items) => collect_inline_candidates(items, total_refs, var_refs, candidates),
     }
 }
 
-fn consider_candidate(
-    d: &Decl,
-    total_refs: &HashMap<String, usize>,
-    var_refs: &HashMap<String, usize>,
-    candidates: &mut HashMap<String, Node>,
-) {
-    let Some(key) = d.name.strip_prefix("--") else {
-        return;
-    };
-
-    if total_refs.get(key).copied().unwrap_or(0) != 1 {
-        return;
-    }
-    if var_refs.get(key).copied().unwrap_or(0) != 1 {
-        return;
-    }
-
-    if matches!(&d.value, Node::Var { fallback: None, .. }) {
-        return;
-    }
-    candidates.insert(key.to_string(), d.value.clone());
-}
-
-fn value_references_any(node: &Node, names: &std::collections::HashSet<String>) -> bool {
+fn value_references_any(node: &Node, names: &HashSet<String>) -> bool {
     let mut found = false;
     visit_value(node, &mut |n| {
         if let Node::Var { name, .. } = n {
@@ -983,41 +817,30 @@ fn value_references_any(node: &Node, names: &std::collections::HashSet<String>) 
 fn substitute_in_items(
     items: &mut [Item],
     candidates: &HashMap<String, Node>,
-    substituted: &mut std::collections::HashSet<String>,
+    substituted: &mut HashSet<String>,
 ) {
-    for item in items.iter_mut() {
+    for item in items {
         match item {
             Item::Decl(d) => substitute_in_node(&mut d.value, candidates, substituted),
-            Item::Rule(r) => substitute_in_rule(r, candidates, substituted),
-            Item::Verbatim(_) => {}
-        }
-    }
-}
-
-fn substitute_in_rule(
-    rule: &mut Rule,
-    candidates: &HashMap<String, Node>,
-    substituted: &mut std::collections::HashSet<String>,
-) {
-    if rule.prelude.is_property() {
-        return;
-    }
-    match &mut rule.body {
-        Body::Decls(items) => {
-            for di in items {
-                if let DeclItem::Decl(d) = di {
-                    substitute_in_node(&mut d.value, candidates, substituted);
+            Item::Rule(r) if !r.prelude.is_property() => match &mut r.body {
+                Body::Decls(decls) => {
+                    for di in decls {
+                        if let DeclItem::Decl(d) = di {
+                            substitute_in_node(&mut d.value, candidates, substituted);
+                        }
+                    }
                 }
-            }
+                Body::Nested(inner) => substitute_in_items(inner, candidates, substituted),
+            },
+            _ => {}
         }
-        Body::Nested(items) => substitute_in_items(items, candidates, substituted),
     }
 }
 
 fn substitute_in_node(
     node: &mut Node,
     candidates: &HashMap<String, Node>,
-    substituted: &mut std::collections::HashSet<String>,
+    substituted: &mut HashSet<String>,
 ) {
     match node {
         Node::Var { name, fallback } => {
@@ -1030,22 +853,19 @@ fn substitute_in_node(
                 *node = value.clone();
             }
         }
-        Node::Calc(inner) | Node::Paren(inner) => {
-            substitute_in_node(inner, candidates, substituted)
-        }
-        Node::MathFn { args, .. } | Node::Fn { args, .. } => {
-            for a in args {
-                substitute_in_node(a, candidates, substituted);
+        Node::Calc(x) | Node::Paren(x) => substitute_in_node(x, candidates, substituted),
+        Node::MathFn { args: xs, .. }
+        | Node::Fn { args: xs, .. }
+        | Node::Product(xs)
+        | Node::Or(xs)
+        | Node::List { items: xs, .. } => {
+            for x in xs {
+                substitute_in_node(x, candidates, substituted);
             }
         }
         Node::Sum(terms) => {
             for t in terms {
                 substitute_in_node(&mut t.node, candidates, substituted);
-            }
-        }
-        Node::Product(factors) => {
-            for f in factors {
-                substitute_in_node(f, candidates, substituted);
             }
         }
         Node::Div(l, r) => {
@@ -1059,55 +879,15 @@ fn substitute_in_node(
             }
             substitute_in_node(default, candidates, substituted);
         }
-        Node::Or(conds) => {
-            for c in conds {
-                substitute_in_node(c, candidates, substituted);
-            }
-        }
-        Node::List { items, .. } => {
-            for item in items {
-                substitute_in_node(item, candidates, substituted);
-            }
-        }
         // A `style()` query compares against its value as written.
-        Node::Style { .. } => {}
-        Node::Int(_)
+        Node::Style { .. }
+        | Node::Int(_)
         | Node::Raw(_)
         | Node::Invalid
         | Node::Ident(_)
         | Node::Str(_)
         | Node::Dim { .. }
         | Node::Hash(_) => {}
-    }
-}
-
-fn drop_inlined(items: &mut Vec<Item>, substituted: &std::collections::HashSet<String>) {
-    items.retain(|item| {
-        if let Item::Decl(d) = item {
-            let key = d.name.strip_prefix("--").unwrap_or(&d.name);
-            return !substituted.contains(key);
-        }
-        true
-    });
-    for item in items.iter_mut() {
-        if let Item::Rule(r) = item {
-            drop_inlined_in_rule(r, substituted);
-        }
-    }
-}
-
-fn drop_inlined_in_rule(rule: &mut Rule, substituted: &std::collections::HashSet<String>) {
-    match &mut rule.body {
-        Body::Decls(items) => {
-            items.retain(|di| {
-                if let DeclItem::Decl(d) = di {
-                    let key = d.name.strip_prefix("--").unwrap_or(&d.name);
-                    return !substituted.contains(key);
-                }
-                true
-            });
-        }
-        Body::Nested(items) => drop_inlined(items, substituted),
     }
 }
 
@@ -1124,26 +904,25 @@ pub fn scrub_verbatim(doc: &mut Doc, transform: &impl Fn(&str) -> String) {
 }
 
 fn scrub_in_items(items: &mut [Item], transform: &impl Fn(&str) -> String) {
-    for item in items.iter_mut() {
+    for item in items {
         match item {
             Item::Verbatim(s) => *s = transform(s),
             Item::Decl(_) => {}
             Item::Rule(r) => {
-                match &mut r.prelude {
-                    Prelude::Selector(s) | Prelude::AtRule { prelude: s, .. } => *s = transform(s),
-                    _ => {}
+                if let Prelude::Selector(s) | Prelude::AtRule { prelude: s, .. } = &mut r.prelude {
+                    *s = transform(s);
                 }
                 r.head_pad = transform(&r.head_pad);
                 r.open_pad = transform(&r.open_pad);
                 match &mut r.body {
-                    Body::Decls(items) => {
-                        for di in items {
+                    Body::Decls(decls) => {
+                        for di in decls {
                             if let DeclItem::Verbatim(s) = di {
                                 *s = transform(s);
                             }
                         }
                     }
-                    Body::Nested(items) => scrub_in_items(items, transform),
+                    Body::Nested(nested) => scrub_in_items(nested, transform),
                 }
                 r.close_pad = transform(&r.close_pad);
             }
@@ -1152,208 +931,148 @@ fn scrub_in_items(items: &mut [Item], transform: &impl Fn(&str) -> String) {
 }
 
 fn count_custom_in_items(items: &[Item], counts: &mut HashMap<String, usize>) {
+    let count_decl = |d: &Decl, counts: &mut HashMap<String, usize>| {
+        bump_custom(counts, &d.name);
+        visit_value(&d.value, &mut |n| match n {
+            Node::Raw(s) => {
+                let mut i = 0;
+                while let Some((a, b)) = next_custom_token(s.as_bytes(), i) {
+                    *counts.entry(s[a..b].to_string()).or_insert(0) += 1;
+                    i = b;
+                }
+            }
+            Node::Var { name, .. }
+            | Node::Style { prop: name, .. }
+            | Node::MathFn { name, .. }
+            | Node::Fn { name, .. }
+            | Node::Ident(name) => bump_custom(counts, name),
+            _ => {}
+        });
+    };
+    let count_text = |s: &str, counts: &mut HashMap<String, usize>| {
+        let mut i = 0;
+        while let Some((a, b)) = next_custom_token(s.as_bytes(), i) {
+            *counts.entry(s[a..b].to_string()).or_insert(0) += 1;
+            i = b;
+        }
+    };
     for item in items {
         match item {
-            Item::Verbatim(s) => scan_custom_in_text(s, counts),
-            Item::Decl(d) => {
-                bump_custom(counts, &d.name);
-                count_custom_in_value(&d.value, counts);
-            }
-            Item::Rule(r) => count_custom_in_rule(r, counts),
-        }
-    }
-}
-
-fn count_custom_in_rule(r: &Rule, counts: &mut HashMap<String, usize>) {
-    match &r.prelude {
-        Prelude::Selector(s) | Prelude::AtRule { prelude: s, .. } => scan_custom_in_text(s, counts),
-        Prelude::Property(name) | Prelude::Keyframes(name) => bump_custom(counts, name),
-        Prelude::Function(f) => {
-            bump_custom(counts, &f.name);
-            for p in &f.params {
-                bump_custom(counts, &p.name);
-            }
-        }
-        Prelude::Container(cond) => count_custom_in_value(cond, counts),
-    }
-    match &r.body {
-        Body::Decls(items) => {
-            for di in items {
-                match di {
-                    DeclItem::Verbatim(s) => scan_custom_in_text(s, counts),
-                    DeclItem::Decl(d) => {
-                        bump_custom(counts, &d.name);
-                        count_custom_in_value(&d.value, counts);
+            Item::Verbatim(s) => count_text(s, counts),
+            Item::Decl(d) => count_decl(d, counts),
+            Item::Rule(r) => {
+                match &r.prelude {
+                    Prelude::Selector(s) | Prelude::AtRule { prelude: s, .. } => {
+                        count_text(s, counts);
                     }
+                    Prelude::Property(n) | Prelude::Keyframes(n) => bump_custom(counts, n),
+                    Prelude::Function(f) => {
+                        bump_custom(counts, &f.name);
+                        for p in &f.params {
+                            bump_custom(counts, &p.name);
+                        }
+                    }
+                    Prelude::Container(cond) => {
+                        let d = Decl::new(String::new(), cond.clone());
+                        count_decl(&d, counts);
+                    }
+                }
+                match &r.body {
+                    Body::Decls(decls) => {
+                        for di in decls {
+                            match di {
+                                DeclItem::Verbatim(s) => count_text(s, counts),
+                                DeclItem::Decl(d) => count_decl(d, counts),
+                            }
+                        }
+                    }
+                    Body::Nested(nested) => count_custom_in_items(nested, counts),
                 }
             }
         }
-        Body::Nested(items) => count_custom_in_items(items, counts),
     }
 }
 
-fn count_custom_in_value(node: &Node, counts: &mut HashMap<String, usize>) {
-    visit_value(node, &mut |n| match n {
-        Node::Raw(s) => scan_custom_in_text(s, counts),
-        Node::Var { name, .. }
-        | Node::Style { prop: name, .. }
-        | Node::MathFn { name, .. }
-        | Node::Fn { name, .. }
-        | Node::Ident(name) => bump_custom(counts, name),
-        _ => {}
-    });
-}
-
 fn bump_custom(counts: &mut HashMap<String, usize>, full_name: &str) {
-    let Some(stripped) = full_name.strip_prefix("--") else {
-        return;
-    };
-    if stripped
-        .as_bytes()
-        .first()
-        .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+    if let Some(stripped) = full_name.strip_prefix("--")
+        && stripped
+            .as_bytes()
+            .first()
+            .copied()
+            .is_some_and(is_custom_name_start)
     {
         *counts.entry(stripped.to_string()).or_insert(0) += 1;
     }
 }
 
-fn scan_custom_in_text(s: &str, counts: &mut HashMap<String, usize>) {
-    each_custom_token(s, |name| {
-        *counts.entry(name.to_string()).or_insert(0) += 1;
-    });
-}
-
 fn rename_in_items(items: &mut [Item], rename: &HashMap<String, String>) {
-    for item in items.iter_mut() {
+    let rename_val = |v: &mut Node| {
+        visit_value_mut(v, &mut |n| match n {
+            Node::Raw(s) => *s = rewrite_custom_in_text(s, rename),
+            Node::Var { name, .. }
+            | Node::Style { prop: name, .. }
+            | Node::MathFn { name, .. }
+            | Node::Fn { name, .. }
+            | Node::Ident(name) => rename_full_name(name, rename),
+            _ => {}
+        });
+    };
+    for item in items {
         match item {
             Item::Verbatim(s) => *s = rewrite_custom_in_text(s, rename),
             Item::Decl(d) => {
                 rename_full_name(&mut d.name, rename);
-                rename_in_value(&mut d.value, rename);
+                rename_val(&mut d.value);
             }
-            Item::Rule(r) => rename_in_rule(r, rename),
-        }
-    }
-}
-
-fn rename_in_rule(r: &mut Rule, rename: &HashMap<String, String>) {
-    match &mut r.prelude {
-        Prelude::Selector(s) | Prelude::AtRule { prelude: s, .. } => {
-            *s = rewrite_custom_in_text(s, rename);
-        }
-        Prelude::Property(name) | Prelude::Keyframes(name) => rename_full_name(name, rename),
-        Prelude::Function(f) => {
-            rename_full_name(&mut f.name, rename);
-            for p in &mut f.params {
-                rename_full_name(&mut p.name, rename);
-            }
-        }
-        Prelude::Container(cond) => rename_in_value(cond, rename),
-    }
-    match &mut r.body {
-        Body::Decls(items) => {
-            for di in items {
-                match di {
-                    DeclItem::Verbatim(s) => *s = rewrite_custom_in_text(s, rename),
-                    DeclItem::Decl(d) => {
-                        rename_full_name(&mut d.name, rename);
-                        rename_in_value(&mut d.value, rename);
+            Item::Rule(r) => {
+                match &mut r.prelude {
+                    Prelude::Selector(s) | Prelude::AtRule { prelude: s, .. } => {
+                        *s = rewrite_custom_in_text(s, rename);
                     }
+                    Prelude::Property(n) | Prelude::Keyframes(n) => rename_full_name(n, rename),
+                    Prelude::Function(f) => {
+                        rename_full_name(&mut f.name, rename);
+                        for p in &mut f.params {
+                            rename_full_name(&mut p.name, rename);
+                        }
+                    }
+                    Prelude::Container(cond) => rename_val(cond),
+                }
+                match &mut r.body {
+                    Body::Decls(decls) => {
+                        for di in decls {
+                            match di {
+                                DeclItem::Verbatim(s) => *s = rewrite_custom_in_text(s, rename),
+                                DeclItem::Decl(d) => {
+                                    rename_full_name(&mut d.name, rename);
+                                    rename_val(&mut d.value);
+                                }
+                            }
+                        }
+                    }
+                    Body::Nested(nested) => rename_in_items(nested, rename),
                 }
             }
         }
-        Body::Nested(items) => rename_in_items(items, rename),
     }
-}
-
-fn rename_in_value(node: &mut Node, rename: &HashMap<String, String>) {
-    visit_value_mut(node, &mut |n| match n {
-        Node::Raw(s) => *s = rewrite_custom_in_text(s, rename),
-        Node::Var { name, .. }
-        | Node::Style { prop: name, .. }
-        | Node::MathFn { name, .. }
-        | Node::Fn { name, .. }
-        | Node::Ident(name) => rename_full_name(name, rename),
-        _ => {}
-    });
 }
 
 fn rename_full_name(full_name: &mut String, rename: &HashMap<String, String>) {
     if let Some(stripped) = full_name.strip_prefix("--")
         && let Some(new) = rename.get(stripped)
     {
-        let mut next = String::with_capacity(2 + new.len());
-        next.push_str("--");
-        next.push_str(new);
-        *full_name = next;
+        *full_name = format!("--{new}");
     }
 }
 
-fn rewrite_custom_in_text(s: &str, rename: &HashMap<String, String>) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            let end = super::parse::skip_css_string(bytes, i);
-            out.push_str(&s[i..end]);
-            i = end;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        if b == b'-'
-            && i + 2 < bytes.len()
-            && bytes[i + 1] == b'-'
-            && is_custom_name_start(bytes[i + 2])
-        {
-            let start = i + 2;
-            let mut j = start;
-            while j < bytes.len() && is_custom_name_cont(bytes[j]) {
-                j += 1;
-            }
-            if let Some(new) = rename.get(&s[start..j]) {
-                out.push_str("--");
-                out.push_str(new);
-            } else {
-                out.push_str(&s[i..j]);
-            }
-            i = j;
-            continue;
-        }
-        out.push(b as char);
-        i += 1;
-    }
-    out
-}
-
-fn each_custom_token(s: &str, mut visit: impl FnMut(&str)) {
-    let bytes = s.as_bytes();
-    let mut i = 0;
+fn next_custom_token(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
             i = super::parse::skip_css_string(bytes, i);
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'-'
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_css_comment(bytes, i);
+        } else if b == b'-'
             && i + 2 < bytes.len()
             && bytes[i + 1] == b'-'
             && is_custom_name_start(bytes[i + 2])
@@ -1363,12 +1082,27 @@ fn each_custom_token(s: &str, mut visit: impl FnMut(&str)) {
             while j < bytes.len() && is_custom_name_cont(bytes[j]) {
                 j += 1;
             }
-            visit(&s[start..j]);
-            i = j;
-            continue;
+            return Some((start, j));
+        } else {
+            i += 1;
         }
-        i += 1;
     }
+    None
+}
+
+fn rewrite_custom_in_text(s: &str, rename: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut last, mut i) = (0, 0);
+    while let Some((a, b)) = next_custom_token(s.as_bytes(), i) {
+        if let Some(new) = rename.get(&s[a..b]) {
+            out.push_str(&s[last..a]);
+            out.push_str(new);
+            last = b;
+        }
+        i = b;
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 pub(crate) fn is_custom_name_start(b: u8) -> bool {
@@ -1393,24 +1127,19 @@ fn scan_text_for(
         if &bytes[i..i + plen] == prefix {
             let start = i + plen;
             let mut j = start;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-                    j += 1;
-                } else {
-                    break;
-                }
+            while j < bytes.len() && is_custom_name_cont(bytes[j]) {
+                j += 1;
             }
-            if j > start && bytes.get(j).is_some_and(|&b| b == end_a || b == end_b) {
-                let name = &buf[start..j];
-                if let Some(stripped) = name.strip_prefix("--") {
-                    *counts.entry(stripped.to_string()).or_insert(0) += 1;
-                }
+            if j > start
+                && bytes.get(j).is_some_and(|&b| b == end_a || b == end_b)
+                && let Some(stripped) = buf[start..j].strip_prefix("--")
+            {
+                *counts.entry(stripped.to_string()).or_insert(0) += 1;
             }
             i = j;
-            continue;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
 }
 
@@ -1418,301 +1147,23 @@ fn scan_text_for(
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_simple_selector_with_decls() {
-        let doc = parse_doc(".foo { --a: 1; --b: 2; }");
-        assert_eq!(doc.items.len(), 1);
-        let Item::Rule(r) = &doc.items[0] else {
-            panic!("expected rule");
+    fn rule_at(doc: &Doc, i: usize) -> &Rule {
+        let Item::Rule(r) = &doc.items[i] else {
+            panic!("expected rule at {i}: {:?}", doc.items);
         };
-        assert_eq!(r.prelude, Prelude::Selector(".foo".to_string()));
-        assert_eq!(r.head_pad, " ");
+        r
+    }
+
+    fn decls_of(r: &Rule) -> &[DeclItem] {
         let Body::Decls(items) = &r.body else {
-            panic!("expected decl body");
+            panic!("expected decls");
         };
-        // Verbatim ws + decl + ws + decl + ws.
-        let decls: Vec<_> = items
-            .iter()
-            .filter_map(|d| {
-                if let DeclItem::Decl(d) = d {
-                    Some(d)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(decls.len(), 2);
-        assert_eq!(decls[0].name, "--a");
-        assert_eq!(decls[1].name, "--b");
+        items
     }
 
-    #[test]
-    fn roundtrips_simple_selector() {
-        let input = ".foo { --a: 1; --b: 2; }";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn roundtrips_at_property() {
-        let input = "@property --x { syntax: \"<integer>\"; initial-value: 0; inherits: true; }";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn roundtrips_at_function() {
-        let input =
-            "@function --eqz(--a <number>) returns <integer> { result: --eq(var(--a), 0); }";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn roundtrips_at_keyframes() {
-        let input = "@keyframes anim { 0%, 100% { --x: 0; } 50% { --x: 1; } }";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn roundtrips_at_container() {
-        let input = "@container style(--c: 1) { .foo { --x: 1; } }";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn preserves_inter_rule_whitespace() {
-        let input = ".a { --x: 1; }\n.b { --y: 2; }\n";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn value_parses_through_to_css_node() {
-        let doc = parse_doc(".foo { --x: calc(var(--a) + 1); }");
-        let Item::Rule(r) = &doc.items[0] else {
-            unreachable!()
-        };
-        let Body::Decls(items) = &r.body else {
-            unreachable!()
-        };
-        let DeclItem::Decl(d) = items
-            .iter()
-            .find(|d| matches!(d, DeclItem::Decl(_)))
-            .unwrap()
-        else {
-            unreachable!()
-        };
-        // `calc(var(--a) + 1)` should parse as a Calc-wrapped Sum.
-        assert!(matches!(d.value, Node::Calc(_)));
-    }
-
-    #[test]
-    fn unrecognized_decl_value_falls_through_as_raw() {
-        // `#fff` isn't in our value grammar; should land as Raw and
-        // print verbatim.
-        let input = ".foo { color: #fff; }";
-        let doc = parse_doc(input);
-        assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn roundtrips_realistic_emit_fragment() {
-        // A small but structurally representative slice of what wss
-        // emits: property registrations, an @function, an @keyframes,
-        // a selector with mixed value shapes.
-        let input = "@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }\n\
-                     @function --eqz(--a <number>) returns <integer> { result: --eq(var(--a), 0); }\n\
-                     @keyframes store { 0%, 100% { --_2pc: var(--_0pc); --_2r0: var(--_0r0); } }\n\
-                     .clk { --pc: 0; --r0: var(--_1r0); --cs_sp: if(style(--pcg0: 1): calc(var(--_1cs_sp) + 1); else: var(--_1cs_sp)); }";
-        let doc = parse_doc(input);
-        let printed = print_doc(&doc);
-        assert_eq!(printed, input, "roundtrip diverged");
-    }
-
-    #[test]
-    fn roundtrips_function_with_angle_bracket_signature() {
-        let input = "@function --csmerge(--idx <number>, --prev <number>) returns <integer> { result: --m16(calc(var(--a) + 1), calc(var(--b) + 2)); }";
-        let doc = parse_doc(input);
-        let printed = print_doc(&doc);
-        assert_eq!(printed, input, "roundtrip diverged");
-    }
-
-    #[test]
-    fn parse_print_keeps_style_cond_value() {
-        let input = ".clk { --cs000: if(style(--cswdp0: 1): --csmerge(0, var(--_1cs000)); else: var(--_1cs000)); }";
-        let doc = parse_doc(input);
-        let printed = print_doc(&doc);
-        assert_eq!(printed, input, "parse+print should be identity");
-    }
-
-    #[test]
-    fn fold_preserves_style_cond_value() {
-        use super::super::fold;
-        let value = "if(style(--cswdp0: 1): --csmerge(0, var(--_1cs000)); else: var(--_1cs000))";
-        let node = super::super::parse(value);
-        let folded = fold(node);
-        let printed = folded.to_css();
-        assert_eq!(printed, value, "fold should be identity for this expr");
-    }
-
-    #[test]
-    fn count_refs_sees_fallback_in_multi_decl_line() {
-        // The shadow-stage line `--_1g0_0: var(--_2g0_0, N); --_1g0_1: var(--_2g0_1, M); ...`
-        // is the one that feeds the doc parser the lookup chain. Each
-        // Var's fallback Int(N) must NOT prevent counting `_2g0_*` as
-        // referenced.
-        let input = ".clk { --_1g0_0: var(--_2g0_0, 68); --_1g0_1: var(--_2g0_1, 51); }";
-        let doc = parse_doc(input);
-        let counts = count_refs(&doc);
-        assert_eq!(
-            counts.get("_2g0_0").copied(),
-            Some(1),
-            "counts: {:?}",
-            counts
-        );
-        assert_eq!(counts.get("_2g0_1").copied(), Some(1));
-    }
-
-    #[test]
-    fn inline_single_use_substitutes_and_drops() {
-        let input = ".clk { --csv6: if(style(--_1pc: 2102): var(--_1r14); else: 0); --consumer: --eq(var(--csv6), 7); }";
-        let mut doc = parse_doc(input);
-        let inlined = inline_single_use(&mut doc, &HashMap::new());
-        assert_eq!(inlined, 1, "csv6 should be inlined");
-        let printed = print_doc(&doc);
-        // After inline, csv6 is gone and the consumer holds the value directly.
-        assert!(
-            !printed.contains("--csv6:"),
-            "decl not removed: {}",
-            printed
-        );
-        assert!(
-            printed
-                .contains("--consumer: --eq(if(style(--_1pc: 2102): var(--_1r14); else: 0), 7);"),
-            "substitution missing: {}",
-            printed
-        );
-    }
-
-    #[test]
-    fn inline_single_use_skips_var_aliases() {
-        // `--r7: var(--_1r7);` is a var-alias; should NOT inline even
-        // though it has refcount 1.
-        let input = ".clk { --r7: var(--_1r7); --consumer: var(--r7); }";
-        let mut doc = parse_doc(input);
-        let inlined = inline_single_use(&mut doc, &HashMap::new());
-        assert_eq!(inlined, 0, "var-alias must be preserved");
-        let printed = print_doc(&doc);
-        assert!(printed.contains("--r7: var(--_1r7);"));
-    }
-
-    #[test]
-    fn inline_single_use_skips_keyframe_decls() {
-        let input = "@keyframes execute { 0%,100% { --_0x: calc(var(--y) + 1); } } @keyframes store { 0%,100% { --_2x: var(--_0x); } }";
-        let mut doc = parse_doc(input);
-        let inlined = inline_single_use(&mut doc, &HashMap::new());
-        assert_eq!(inlined, 0, "{}", print_doc(&doc));
-    }
-
-    #[test]
-    fn inline_single_use_skips_style_referenced_names() {
-        // `--csi0` is referenced via style(--csi0: 1), not var(...).
-        // Inlining isn't valid: we'd have to splice the value into
-        // the style() predicate, which is a different operation.
-        let input = ".clk { --csi0: if(style(--p: 1): 1; else: 0); --consumer: if(style(--csi0: 1): 5; else: 9); }";
-        let mut doc = parse_doc(input);
-        let inlined = inline_single_use(&mut doc, &HashMap::new());
-        assert_eq!(inlined, 0);
-    }
-
-    #[test]
-    fn inline_single_use_respects_external_seed() {
-        let input = ".clk { --x: if(style(--p: 1): 1; else: 0); --y: --eq(var(--x), 0); }";
-        let mut doc = parse_doc(input);
-        let mut external = HashMap::new();
-        external.insert("x".to_string(), 1);
-        let inlined = inline_single_use(&mut doc, &external);
-        assert_eq!(inlined, 0, "externally-referenced decl must survive");
-    }
-
-    #[test]
-    fn dce_keeps_decls_referenced_from_other_buffer_via_seed() {
-        // Two rules: one declares `--_2g0_0` inside a keyframe stage,
-        // the other reads it via `var(--_2g0_0, 0)`. DCE should keep
-        // BOTH when the reader is counted in the seed refs.
-        let input_a = "@keyframes store { 0%, 100% { --_2g0_0: var(--_0g0_0); } }";
-        let input_b = ".clk { --_1g0_0: var(--_2g0_0, 0); }";
-        let mut doc_a = parse_doc(input_a);
-        let doc_b = parse_doc(input_b);
-        let mut refs = count_refs(&doc_a);
-        for (k, v) in count_refs(&doc_b) {
-            *refs.entry(k).or_insert(0) += v;
-        }
-        // Seed --_1g0_0 as externally referenced (mimics base.html).
-        *refs.entry("_1g0_0".to_string()).or_insert(0) += 1;
-        *refs.entry("_0g0_0".to_string()).or_insert(0) += 1;
-        let dropped = dce(&mut doc_a, &refs);
-        assert_eq!(dropped, 0, "--_2g0_0 should be kept");
-        let printed = print_doc(&doc_a);
-        assert!(printed.contains("--_2g0_0:"), "decl missing: {}", printed);
-    }
-
-    #[test]
-    fn roundtrips_keyframes_with_multi_decl_lines() {
-        // The real @keyframes store body has many `--name: var(...)`
-        // decls separated by `;` on the SAME line, often multiple
-        // lines like that, all inside `0%, 100% { ... }`. Parser must
-        // preserve them through doc → fold → doc roundtrip.
-        let input = "@keyframes store {\n  0%, 100% {\n    --_2pc: var(--_0pc);\n    --_2r0: var(--_0r0); --_2r1: var(--_0r1); --_2r2: var(--_0r2);\n    --_2g0_0: var(--_0g0_0); --_2g0_1: var(--_0g0_1); --_2g0_2: var(--_0g0_2); --_2g0_3: var(--_0g0_3);\n  }\n}";
-        let doc = parse_doc(input);
-        let printed = print_doc(&doc);
-        assert_eq!(printed, input, "roundtrip diverged");
-    }
-
-    #[test]
-    fn roundtrips_function_with_nested_if_semicolons() {
-        // The actual `--csmerge` body has `if(arms; else: V)` patterns
-        // with `;` at paren depth > 0 — these must not terminate the
-        // outer `result: <expr>;` decl.
-        let input = "@function --csmerge(--idx <number>, --prev <number>) returns <integer> { result: --m16(calc(if(style(--pcg0: 1): 0; else: 1)), calc(if(style(--pcg0: 1): 1; else: 0))); }";
-        let doc = parse_doc(input);
-        let printed = print_doc(&doc);
-        assert_eq!(printed, input, "roundtrip diverged");
-    }
-
-    #[test]
-    fn property_value_simplifies_through_to_css_fold() {
-        use super::super::fold;
-        let input = ".foo { --x: calc(var(--a) + 0); }";
-        let mut doc = parse_doc(input);
-        // Pull out the decl, run fold on its value, write back.
-        if let Item::Rule(r) = &mut doc.items[0]
-            && let Body::Decls(items) = &mut r.body
-        {
-            for di in items {
-                if let DeclItem::Decl(d) = di {
-                    d.value = fold(d.value.clone());
-                }
-            }
-        }
-        let printed = print_doc(&doc);
-        assert!(printed.contains("--x: var(--a);"));
-    }
-
-    #[test]
-    fn roundtrips_comments_in_various_positions() {
-        for input in [
-            ".a { /* hi */ --x: 1; }",
-            "/* top */ .a { --x: 1; }",
-            ".a { --x: 1; /* between */ --y: 2; }",
-        ] {
-            let doc = parse_doc(input);
-            let printed = print_doc(&doc);
-            assert_eq!(printed, input, "comment-bearing fragment lost on roundtrip");
-        }
+    #[track_caller]
+    fn roundtrip(input: &str) {
+        assert_eq!(print_doc(&parse_doc(input)), input);
     }
 
     fn fold_buffer(input: &str) -> String {
@@ -1722,60 +1173,171 @@ mod tests {
     }
 
     #[test]
-    fn fold_doc_preserves_non_value_text() {
-        let input = ".foo { color: red; }\n";
-        assert_eq!(fold_buffer(input), input);
-    }
-
-    #[test]
-    fn fold_doc_simplifies_decl_at_top_level() {
-        let input = " --r12: calc(var(--x) + 0);\n";
-        // Top-level decl outside a rule still folds.
-        let out = fold_buffer(input);
-        assert!(out.contains("--r12: var(--x);"), "got: {out}");
-    }
-
-    #[test]
-    fn fold_doc_handles_if_value() {
-        let input = ".clk { --pc: if(style(--p: 1): --eq1(1); else: 0); }";
-        let out = fold_buffer(input);
-        assert!(
-            out.contains("--pc: if(style(--p: 1): 1; else: 0);"),
-            "got: {out}"
+    fn parses_simple_selector_with_decls() {
+        let doc = parse_doc(".foo { --a: 1; --b: 2; }");
+        assert_eq!(doc.items.len(), 1);
+        let r = rule_at(&doc, 0);
+        assert_eq!(r.prelude, Prelude::Selector(".foo".into()));
+        assert_eq!(r.head_pad, " ");
+        let decls: Vec<_> = decls_of(r)
+            .iter()
+            .filter_map(|d| match d {
+                DeclItem::Decl(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            (decls.len(), decls[0].name.as_str(), decls[1].name.as_str()),
+            (2, "--a", "--b")
         );
     }
 
     #[test]
-    fn fold_doc_preserves_pseudo_selector_layout() {
-        let input = ".btn:hover { color: red; }\n";
-        assert_eq!(fold_buffer(input), input);
+    fn roundtrips_fragments() {
+        for input in [
+            ".foo { --a: 1; --b: 2; }",
+            "@property --x { syntax: \"<integer>\"; initial-value: 0; inherits: true; }",
+            "@function --eqz(--a <number>) returns <integer> { result: --eq(var(--a), 0); }",
+            "@keyframes anim { 0%, 100% { --x: 0; } 50% { --x: 1; } }",
+            "@container style(--c: 1) { .foo { --x: 1; } }",
+            ".a { --x: 1; }\n.b { --y: 2; }\n",
+            ".foo { color: #fff; }",
+            "@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }\n\
+             @function --eqz(--a <number>) returns <integer> { result: --eq(var(--a), 0); }\n\
+             @keyframes store { 0%, 100% { --_2pc: var(--_0pc); --_2r0: var(--_0r0); } }\n\
+             .clk { --pc: 0; --r0: var(--_1r0); --cs_sp: if(style(--pcg0: 1): calc(var(--_1cs_sp) + 1); else: var(--_1cs_sp)); }",
+            "@function --csmerge(--idx <number>, --prev <number>) returns <integer> { result: --m16(calc(var(--a) + 1), calc(var(--b) + 2)); }",
+            ".clk { --cs000: if(style(--cswdp0: 1): --csmerge(0, var(--_1cs000)); else: var(--_1cs000)); }",
+            "@keyframes store {\n  0%, 100% {\n    --_2pc: var(--_0pc);\n    --_2r0: var(--_0r0); --_2r1: var(--_0r1); --_2r2: var(--_0r2);\n    --_2g0_0: var(--_0g0_0); --_2g0_1: var(--_0g0_1); --_2g0_2: var(--_0g0_2); --_2g0_3: var(--_0g0_3);\n  }\n}",
+            "@function --csmerge(--idx <number>, --prev <number>) returns <integer> { result: --m16(calc(if(style(--pcg0: 1): 0; else: 1)), calc(if(style(--pcg0: 1): 1; else: 0))); }",
+            ".a { /* hi */ --x: 1; }",
+            "/* top */ .a { --x: 1; }",
+            ".a { --x: 1; /* between */ --y: 2; }",
+        ] {
+            roundtrip(input);
+        }
     }
 
     #[test]
-    fn fold_doc_folds_inside_function_body() {
-        let input = "@function --csmerge() { result: calc(var(--x) * 0 + var(--y)); }";
-        let out = fold_buffer(input);
-        assert!(out.contains("result: var(--y);"), "got: {out}");
-    }
-
-    #[test]
-    fn fold_doc_passes_through_unparseable_value() {
-        let input = "  color: #ff0000;\n";
-        assert_eq!(fold_buffer(input), input);
-    }
-
-    #[test]
-    fn fold_doc_folds_compare_calls() {
-        let input = ".x { --x: --eq(2, 2); }";
-        let out = fold_buffer(input);
-        assert!(out.contains("--x: 1;"), "got: {out}");
-    }
-
-    fn rule_at(doc: &Doc, i: usize) -> &Rule {
-        let Item::Rule(r) = &doc.items[i] else {
-            panic!("expected a rule at {i}: {:?}", doc.items);
+    fn value_parses_through_to_css_node() {
+        let doc = parse_doc(".foo { --x: calc(var(--a) + 1); }");
+        let DeclItem::Decl(d) = decls_of(rule_at(&doc, 0))
+            .iter()
+            .find(|d| matches!(d, DeclItem::Decl(_)))
+            .unwrap()
+        else {
+            unreachable!()
         };
-        r
+        assert!(matches!(d.value, Node::Calc(_)));
+    }
+
+    #[test]
+    fn fold_preserves_style_cond_value() {
+        let value = "if(style(--cswdp0: 1): --csmerge(0, var(--_1cs000)); else: var(--_1cs000))";
+        assert_eq!(
+            super::super::fold(super::super::parse(value)).to_css(),
+            value
+        );
+    }
+
+    #[test]
+    fn count_refs_sees_fallback_in_multi_decl_line() {
+        let doc = parse_doc(".clk { --_1g0_0: var(--_2g0_0, 68); --_1g0_1: var(--_2g0_1, 51); }");
+        let counts = count_refs(&doc);
+        assert_eq!(counts.get("_2g0_0").copied(), Some(1), "counts: {counts:?}");
+        assert_eq!(counts.get("_2g0_1").copied(), Some(1));
+    }
+
+    #[test]
+    fn inline_single_use_cases() {
+        let mut doc = parse_doc(
+            ".clk { --csv6: if(style(--_1pc: 2102): var(--_1r14); else: 0); --consumer: --eq(var(--csv6), 7); }",
+        );
+        assert_eq!(inline_single_use(&mut doc, &HashMap::new()), 1);
+        let printed = print_doc(&doc);
+        assert!(!printed.contains("--csv6:"), "decl not removed: {printed}");
+        assert!(
+            printed
+                .contains("--consumer: --eq(if(style(--_1pc: 2102): var(--_1r14); else: 0), 7);")
+        );
+
+        for input in [
+            ".clk { --r7: var(--_1r7); --consumer: var(--r7); }",
+            "@keyframes execute { 0%,100% { --_0x: calc(var(--y) + 1); } } @keyframes store { 0%,100% { --_2x: var(--_0x); } }",
+            ".clk { --csi0: if(style(--p: 1): 1; else: 0); --consumer: if(style(--csi0: 1): 5; else: 9); }",
+        ] {
+            let mut doc = parse_doc(input);
+            assert_eq!(inline_single_use(&mut doc, &HashMap::new()), 0, "{input}");
+        }
+        assert!(
+            print_doc(&parse_doc(
+                ".clk { --r7: var(--_1r7); --consumer: var(--r7); }"
+            ))
+            .contains("--r7: var(--_1r7);")
+        );
+
+        let mut doc =
+            parse_doc(".clk { --x: if(style(--p: 1): 1; else: 0); --y: --eq(var(--x), 0); }");
+        let ext = HashMap::from([("x".to_string(), 1)]);
+        assert_eq!(inline_single_use(&mut doc, &ext), 0);
+
+        let mut doc =
+            parse_doc(".m { --mv-0: 8px 8px red; box-shadow: var(--mv-0), 0 0 transparent; }");
+        assert_eq!(inline_single_use(&mut doc, &HashMap::new()), 0);
+        assert_eq!(count_refs(&doc).get("mv-0"), Some(&1));
+    }
+
+    #[test]
+    fn dce_keeps_decls_referenced_from_other_buffer_via_seed() {
+        let mut doc_a = parse_doc("@keyframes store { 0%, 100% { --_2g0_0: var(--_0g0_0); } }");
+        let doc_b = parse_doc(".clk { --_1g0_0: var(--_2g0_0, 0); }");
+        let mut refs = count_refs(&doc_a);
+        for (k, v) in count_refs(&doc_b) {
+            *refs.entry(k).or_insert(0) += v;
+        }
+        *refs.entry("_1g0_0".into()).or_insert(0) += 1;
+        *refs.entry("_0g0_0".into()).or_insert(0) += 1;
+        assert_eq!(dce(&mut doc_a, &refs), 0);
+        assert!(print_doc(&doc_a).contains("--_2g0_0:"));
+    }
+
+    #[test]
+    fn property_value_simplifies_through_to_css_fold() {
+        let mut doc = parse_doc(".foo { --x: calc(var(--a) + 0); }");
+        if let Item::Rule(r) = &mut doc.items[0]
+            && let Body::Decls(items) = &mut r.body
+        {
+            for di in items {
+                if let DeclItem::Decl(d) = di {
+                    d.value = super::super::fold(d.value.clone());
+                }
+            }
+        }
+        assert!(print_doc(&doc).contains("--x: var(--a);"));
+    }
+
+    #[test]
+    fn fold_doc_cases() {
+        for (input, expected) in [
+            (".foo { color: red; }\n", ".foo { color: red; }\n"),
+            (" --r12: calc(var(--x) + 0);\n", " --r12: var(--x);\n"),
+            (
+                ".clk { --pc: if(style(--p: 1): --eq1(1); else: 0); }",
+                ".clk { --pc: if(style(--p: 1): 1; else: 0); }",
+            ),
+            (
+                ".btn:hover { color: red; }\n",
+                ".btn:hover { color: red; }\n",
+            ),
+            (
+                "@function --csmerge() { result: calc(var(--x) * 0 + var(--y)); }",
+                "@function --csmerge() { result: var(--y); }",
+            ),
+            ("  color: #ff0000;\n", "  color: #ff0000;\n"),
+            (".x { --x: --eq(2, 2); }", ".x { --x: 1; }"),
+        ] {
+            assert_eq!(fold_buffer(input), expected, "input: {input}");
+        }
     }
 
     #[test]
@@ -1795,11 +1357,11 @@ mod tests {
                 params: vec![
                     Param {
                         name: "--c".into(),
-                        syntax: Some("<integer>".into()),
+                        syntax: Some("<integer>".into())
                     },
                     Param {
                         name: "--t".into(),
-                        syntax: None,
+                        syntax: None
                     },
                 ],
                 returns: Some("<number>".into()),
@@ -1817,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_final_decl_without_semicolon() {
+    fn parses_final_decl_important_and_braces_in_strings() {
         let doc = parse_doc("@keyframes r { 0% { --rng0: 0 } }");
         let Body::Nested(stages) = &rule_at(&doc, 0).body else {
             panic!("expected keyframe stages");
@@ -1825,42 +1387,19 @@ mod tests {
         let Item::Rule(stage) = &stages[0] else {
             panic!("expected a stage");
         };
-        let Body::Decls(items) = &stage.body else {
-            panic!("expected decls");
-        };
-        assert!(matches!(&items[..], [DeclItem::Decl(d)] if d.name == "--rng0"));
+        assert!(matches!(decls_of(stage), [DeclItem::Decl(d)] if d.name == "--rng0"));
         assert_eq!(print_doc(&doc), "@keyframes r { 0% { --rng0: 0; } }");
-    }
 
-    #[test]
-    fn parses_important_and_comments() {
         let input = ".a { /* hi */ animation-play-state: paused, paused !important; }";
         let doc = parse_doc(input);
-        let Body::Decls(items) = &rule_at(&doc, 0).body else {
-            panic!("expected decls");
-        };
+        let items = decls_of(rule_at(&doc, 0));
         assert!(matches!(&items[0], DeclItem::Verbatim(c) if c == "/* hi */ "));
         assert!(matches!(&items[1], DeclItem::Decl(d) if d.important));
         assert_eq!(print_doc(&doc), input);
-    }
 
-    #[test]
-    fn braces_in_strings_do_not_split_rules() {
         let input = "@function --c(--i <integer>) returns <string> { result: if(style(--i: 1): \"{\"; else: \"}\"); }";
         let doc = parse_doc(input);
-        let Body::Decls(items) = &rule_at(&doc, 0).body else {
-            panic!("expected decls");
-        };
-        assert!(matches!(&items[..], [DeclItem::Decl(d)] if d.name == "result"));
+        assert!(matches!(decls_of(rule_at(&doc, 0)), [DeclItem::Decl(d)] if d.name == "result"));
         assert_eq!(print_doc(&doc), input);
-    }
-
-    #[test]
-    fn inline_single_use_skips_standard_properties() {
-        // The emitter chunks long `box-shadow` lists into custom properties.
-        let input = ".m { --mv-0: 8px 8px red; box-shadow: var(--mv-0), 0 0 transparent; }";
-        let mut doc = parse_doc(input);
-        assert_eq!(inline_single_use(&mut doc, &HashMap::new()), 0);
-        assert_eq!(count_refs(&doc).get("mv-0"), Some(&1));
     }
 }

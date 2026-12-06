@@ -163,117 +163,77 @@ mod tests {
 
     #[track_caller]
     fn roundtrips(html: &str) {
-        let page = Page::from_html(html);
-        assert_eq!(page.print(), html, "roundtrip diverged");
+        assert_eq!(Page::from_html(html).print(), html, "roundtrip diverged");
     }
 
     #[test]
-    fn roundtrips_empty() {
-        roundtrips("");
-    }
-
-    #[test]
-    fn roundtrips_plain_html() {
-        roundtrips("<html><body>hi</body></html>");
-    }
-
-    #[test]
-    fn roundtrips_one_style_block() {
-        roundtrips("<style>.a { --x: 1; --y: calc(var(--x) + 1); }</style>");
-    }
-
-    #[test]
-    fn roundtrips_style_with_attributes() {
-        roundtrips("<style type=\"text/css\" id=\"main\">.a { --x: 1; }</style>");
+    fn roundtrip_cases() {
+        for html in [
+            "",
+            "<html><body>hi</body></html>",
+            "<style>.a { --x: 1; --y: calc(var(--x) + 1); }</style>",
+            "<style type=\"text/css\" id=\"main\">.a { --x: 1; }</style>",
+            "<html>\n<head><style>.a { --x: 1; }</style></head>\n\
+             <body>\n<style>.b { --y: 2; }</style>\n\
+             <script>console.log('hi')</script>\n\
+             <script>var x = 1;</script>\n\
+             </body>\n</html>",
+            "<style>.a { --x: 1; }</style><style>.b { --y: 2; }</style>",
+            "<!doctype html>\n<html>\n<head>\n<style>\n\
+             @property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }\n\
+             .clk { --pc: 0; --r0: var(--_1r0); }\n\
+             </style>\n</head>\n<body>\n<div class=\"terminal\"></div>\n<script>\n\
+             const x = document.querySelector('.terminal');\n\
+             console.log('--pc:', getComputedStyle(x).getPropertyValue('--pc'));\n\
+             </script>\n</body>\n</html>\n",
+        ] {
+            roundtrips(html);
+        }
     }
 
     #[test]
     fn canonicalises_css_decl_separator() {
-        // The CSS pretty-printer always emits `--name: value;` with
-        // exactly one space after the colon; whitespace elsewhere is
-        // preserved verbatim.
-        let page = Page::from_html("<style>.a{--x:1;}</style>");
-        assert_eq!(page.print(), "<style>.a{--x: 1;}</style>");
+        assert_eq!(
+            Page::from_html("<style>.a{--x:1;}</style>").print(),
+            "<style>.a{--x: 1;}</style>"
+        );
     }
 
     #[test]
-    fn roundtrips_multiple_styles_and_scripts() {
-        let html = "<html>\n<head><style>.a { --x: 1; }</style></head>\n\
-                    <body>\n<style>.b { --y: 2; }</style>\n\
-                    <script>console.log('hi')</script>\n\
-                    <script>var x = 1;</script>\n\
-                    </body>\n</html>";
-        roundtrips(html);
-    }
-
-    #[test]
-    fn segments_partition_style_and_text() {
+    fn segments_partition_style_and_script() {
         let page = Page::from_html("pre<style>.a { --x: 1; }</style>post");
         assert_eq!(page.segments.len(), 3);
-        match &page.segments[0] {
-            Segment::Text(s) => assert_eq!(s, "pre<style>"),
-            _ => panic!("expected text segment"),
-        }
-        match &page.segments[1] {
-            Segment::StyleBody(_) => {}
-            _ => panic!("expected style body"),
-        }
-        match &page.segments[2] {
-            Segment::Text(s) => assert_eq!(s, "</style>post"),
-            _ => panic!("expected text segment"),
-        }
-    }
+        assert!(matches!(&page.segments[0], Segment::Text(s) if s == "pre<style>"));
+        assert!(matches!(&page.segments[1], Segment::StyleBody(_)));
+        assert!(matches!(&page.segments[2], Segment::Text(s) if s == "</style>post"));
 
-    #[test]
-    fn segments_partition_script() {
         let page = Page::from_html("<script>let a=1;</script>");
         assert_eq!(page.segments.len(), 3);
-        match &page.segments[1] {
-            Segment::ScriptBody(b) => assert_eq!(b, "let a=1;"),
-            _ => panic!("expected script body"),
-        }
+        assert!(matches!(&page.segments[1], Segment::ScriptBody(b) if b == "let a=1;"));
     }
 
     #[test]
-    fn does_not_mistake_styles_tag_for_style() {
-        // The HTML uses `<styles>` (not a real tag, but here for
-        // boundary testing). Must not be classified as `<style>`.
+    fn tag_boundaries_and_unterminated_pass_through() {
         let html = "<styles>not css</styles>";
         let page = Page::from_html(html);
         assert!(matches!(page.segments.as_slice(), [Segment::Text(_)]));
         assert_eq!(page.print(), html);
-    }
 
-    #[test]
-    fn unterminated_style_passes_through_as_text() {
-        let html = "<style>.a { --x: 1; ";
-        let page = Page::from_html(html);
-        assert_eq!(page.print(), html);
-    }
-
-    #[test]
-    fn unterminated_open_tag_passes_through_as_text() {
-        let html = "<style ";
-        let page = Page::from_html(html);
-        assert_eq!(page.print(), html);
-    }
-
-    #[test]
-    fn parses_style_body_as_doc() {
-        let page = Page::from_html("<style>.a { --x: 1; }</style>");
-        let mut found = 0;
-        for doc in page.style_docs() {
-            for item in &doc.items {
-                if let crate::css::Item::Rule(_) = item {
-                    found += 1;
-                }
-            }
+        for html in ["<style>.a { --x: 1; ", "<style "] {
+            assert_eq!(Page::from_html(html).print(), html);
         }
-        assert_eq!(found, 1);
     }
 
     #[test]
-    fn mutating_style_doc_shows_up_in_print() {
+    fn style_doc_inspection_and_mutation() {
+        let page = Page::from_html("<style>.a { --x: 1; }</style>");
+        let found = page
+            .style_docs()
+            .flat_map(|d| &d.items)
+            .filter(|it| matches!(it, crate::css::Item::Rule(_)))
+            .count();
+        assert_eq!(found, 1);
+
         let mut page = Page::from_html("<style>.a { --x: 1; }</style>");
         for doc in page.style_docs_mut() {
             for item in &mut doc.items {
@@ -289,55 +249,21 @@ mod tests {
             }
         }
         let out = page.print();
-        assert!(out.contains("--renamed: 1"), "got: {out}");
-        assert!(!out.contains("--x:"));
+        assert!(
+            out.contains("--renamed: 1") && !out.contains("--x:"),
+            "got: {out}"
+        );
     }
 
     #[test]
-    fn map_text_and_scripts_touches_only_text_segments() {
+    fn map_text_and_scripts_behavior() {
         let mut page = Page::from_html("AAA<style>.a { --x: 1; }</style>BBB");
         page.map_text_and_scripts(|s| s.replace("AAA", "<<<"));
         let out = page.print();
-        assert!(out.starts_with("<<<"));
-        assert!(out.contains("--x: 1"));
-    }
+        assert!(out.starts_with("<<<") && out.contains("--x: 1"));
 
-    #[test]
-    fn map_text_and_scripts_rewrites_script_body() {
         let mut page = Page::from_html("<script>let a = 1;</script>");
         page.map_text_and_scripts(|s| s.replace("let", "var"));
-        // Both the surrounding text and the script body should get
-        // the transform — but only ScriptBody and Text segments are
-        // touched. The replacement of "let" only matches inside the
-        // script body here.
         assert_eq!(page.print(), "<script>var a = 1;</script>");
-    }
-
-    #[test]
-    fn roundtrips_adjacent_blocks() {
-        roundtrips("<style>.a { --x: 1; }</style><style>.b { --y: 2; }</style>");
-    }
-
-    #[test]
-    fn roundtrips_realistic_emit_shape() {
-        let html = "\
-<!doctype html>
-<html>
-<head>
-<style>
-@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }
-.clk { --pc: 0; --r0: var(--_1r0); }
-</style>
-</head>
-<body>
-<div class=\"terminal\"></div>
-<script>
-const x = document.querySelector('.terminal');
-console.log('--pc:', getComputedStyle(x).getPropertyValue('--pc'));
-</script>
-</body>
-</html>
-";
-        roundtrips(html);
     }
 }

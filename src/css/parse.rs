@@ -35,17 +35,29 @@ fn space_list_parser<'a>() -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
             let math = math_expr_parser(atom.clone()).boxed();
 
             choice((
-                calc_call(math.clone()),
-                var_call(comma_list(space_list.clone())),
-                if_call(),
-                style_call(),
+                paren_call("calc(", math.clone()).map(|x| Node::Calc(Box::new(x))),
+                paren_call(
+                    "var(",
+                    css_ident().padded().then(
+                        just(',')
+                            .padded()
+                            .ignore_then(comma_list(space_list.clone()))
+                            .or_not(),
+                    ),
+                )
+                .map(|(name, fb)| Node::Var {
+                    name: name.to_string(),
+                    fallback: fb.map(Box::new),
+                }),
+                paren_call("if(", balanced_body()).map(|b| parse_if_body(&b)),
+                paren_call("style(", balanced_body()).map(|b| parse_style_body(&b)),
                 math_fn_call(math.clone()),
                 user_fn_call(space_list.clone()),
-                paren_atom(math),
+                paren_call("(", math).map(|x| Node::Paren(Box::new(x))),
                 number(),
                 string_literal(),
                 hash_token(),
-                bare_ident(),
+                css_ident().map(|s: &str| Node::Ident(s.to_string())),
             ))
         });
         // Components are only split at whitespace: `a#b` is not `a #b`.
@@ -73,10 +85,13 @@ fn comma_list<'a>(
         .map(|items| list(ListSep::Comma, items))
 }
 
-/// `)`, with any whitespace before it. Whitespace after it separates the
-/// next component and is left to the caller.
-fn close_paren<'a>() -> impl Parser<'a, &'a str, char, Err<'a>> + Clone {
-    text::whitespace().ignore_then(just(')'))
+fn paren_call<'a, T: 'a>(
+    prefix: &'a str,
+    inner: impl Parser<'a, &'a str, T, Err<'a>> + Clone + 'a,
+) -> impl Parser<'a, &'a str, T, Err<'a>> + Clone {
+    just(prefix)
+        .ignore_then(inner)
+        .then_ignore(text::whitespace().ignore_then(just(')')))
 }
 
 fn list(sep: ListSep, mut items: Vec<Node>) -> Node {
@@ -208,29 +223,6 @@ fn css_ident<'a>() -> impl Parser<'a, &'a str, &'a str, Err<'a>> + Clone {
         .to_slice()
 }
 
-fn calc_call<'a>(
-    math: impl Parser<'a, &'a str, Node, Err<'a>> + Clone + 'a,
-) -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
-    just("calc(")
-        .ignore_then(math)
-        .then_ignore(close_paren())
-        .map(|inner| Node::Calc(Box::new(inner)))
-}
-
-fn var_call<'a>(
-    value: impl Parser<'a, &'a str, Node, Err<'a>> + Clone + 'a,
-) -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
-    let fallback = just(',').padded().ignore_then(value).or_not();
-    just("var(")
-        .ignore_then(css_ident().padded())
-        .then(fallback)
-        .then_ignore(close_paren())
-        .map(|(name, fb)| Node::Var {
-            name: name.to_string(),
-            fallback: fb.map(Box::new),
-        })
-}
-
 fn math_fn_call<'a>(
     math: impl Parser<'a, &'a str, Node, Err<'a>> + Clone + 'a,
 ) -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
@@ -242,7 +234,7 @@ fn math_fn_call<'a>(
                 .at_least(1)
                 .collect::<Vec<_>>(),
         )
-        .then_ignore(close_paren())
+        .then_ignore(text::whitespace().ignore_then(just(')')))
         .map(|(name, args)| Node::MathFn {
             name: name.to_string(),
             args,
@@ -253,41 +245,14 @@ fn user_fn_call<'a>(
     arg: impl Parser<'a, &'a str, Node, Err<'a>> + Clone + 'a,
 ) -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
     css_ident()
-        .filter(|s: &&str| !Node::is_math_function(s) && *s != "var" && *s != "if" && *s != "style")
+        .filter(|s: &&str| !Node::is_math_function(s) && !matches!(*s, "var" | "if" | "style"))
         .then_ignore(just('('))
         .then(arg.separated_by(just(',').padded()).collect::<Vec<_>>())
-        .then_ignore(close_paren())
+        .then_ignore(text::whitespace().ignore_then(just(')')))
         .map(|(name, args)| Node::Fn {
             name: name.to_string(),
             args,
         })
-}
-
-fn paren_atom<'a>(
-    math: impl Parser<'a, &'a str, Node, Err<'a>> + Clone + 'a,
-) -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
-    just('(')
-        .ignore_then(math)
-        .then_ignore(close_paren())
-        .map(|inner| Node::Paren(Box::new(inner)))
-}
-
-fn bare_ident<'a>() -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
-    css_ident().map(|s: &str| Node::Ident(s.to_string()))
-}
-
-fn if_call<'a>() -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
-    just("if(")
-        .ignore_then(balanced_body())
-        .then_ignore(close_paren())
-        .map(|body| parse_if_body(&body))
-}
-
-fn style_call<'a>() -> impl Parser<'a, &'a str, Node, Err<'a>> + Clone {
-    just("style(")
-        .ignore_then(balanced_body())
-        .then_ignore(close_paren())
-        .map(|body| parse_style_body(&body))
 }
 
 fn balanced_body<'a>() -> impl Parser<'a, &'a str, String, Err<'a>> + Clone {
@@ -401,10 +366,9 @@ fn style_feature(prop: &str, value: &str) -> Node {
     }
 }
 
-fn top_level_colon(s: &str) -> Option<usize> {
+fn scan_top_level(s: &str, mut on_byte: impl FnMut(usize, u8) -> bool) {
     let bytes = s.as_bytes();
-    let mut depth: i32 = 0;
-    let mut i = 0;
+    let (mut depth, mut i) = (0i32, 0);
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' || b == b'\'' {
@@ -414,12 +378,23 @@ fn top_level_colon(s: &str) -> Option<usize> {
         match b {
             b'(' => depth += 1,
             b')' => depth -= 1,
-            b':' if depth == 0 => return Some(i),
+            _ if depth == 0 && on_byte(i, b) => break,
             _ => {}
         }
         i += 1;
     }
-    None
+}
+
+fn top_level_colon(s: &str) -> Option<usize> {
+    let mut found = None;
+    scan_top_level(s, |i, b| {
+        if b == b':' {
+            found = Some(i);
+            return true;
+        }
+        false
+    });
+    found
 }
 
 fn parse_cond(s: &str) -> Node {
@@ -432,27 +407,14 @@ fn parse_cond(s: &str) -> Node {
 
 fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut depth: i32 = 0;
     let mut start = 0;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            i = skip_css_string(bytes, i);
-            continue;
+    scan_top_level(s, |i, b| {
+        if b == sep {
+            parts.push(&s[start..i]);
+            start = i + 1;
         }
-        match b {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            x if x == sep && depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+        false
+    });
     parts.push(&s[start..]);
     parts
 }
@@ -471,26 +433,13 @@ pub(crate) fn skip_css_string(bytes: &[u8], start: usize) -> usize {
 }
 
 fn find_arm_colon(arm: &str) -> Option<usize> {
-    let bytes = arm.as_bytes();
-    let mut depth: i32 = 0;
     let mut best = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            i = skip_css_string(bytes, i);
-            continue;
+    scan_top_level(arm, |i, b| {
+        if b == b':' {
+            best = Some(i);
         }
-        match b {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b':' if depth == 0 => {
-                best = Some(i);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+        false
+    });
     best
 }
 

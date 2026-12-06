@@ -33,31 +33,25 @@ fn fold_step(node: Node) -> Node {
 /// Recurse into children of `node`, leaving the shape of the parent
 /// alone. Each child is fully simplified before we look at the parent.
 fn fold_children(node: Node) -> Node {
+    let map_vec = |xs: Vec<Node>| xs.into_iter().map(fold_step).collect();
     match node {
-        Node::Int(_)
-        | Node::Raw(_)
-        | Node::Style { .. }
-        | Node::Invalid
-        | Node::Ident(_)
-        | Node::Str(_)
-        | Node::Dim { .. }
-        | Node::Hash(_) => node,
         Node::List { sep, items } => Node::List {
             sep,
-            items: items.into_iter().map(fold_step).collect(),
+            items: map_vec(items),
         },
         Node::Var { name, fallback } => Node::Var {
             name,
             fallback: fallback.map(|fb| Box::new(fold_step(*fb))),
         },
-        Node::Calc(inner) => Node::Calc(Box::new(fold_step(*inner))),
+        Node::Calc(x) => Node::Calc(Box::new(fold_step(*x))),
+        Node::Paren(x) => Node::Paren(Box::new(fold_step(*x))),
         Node::MathFn { name, args } => Node::MathFn {
             name,
-            args: args.into_iter().map(fold_step).collect(),
+            args: map_vec(args),
         },
         Node::Fn { name, args } => Node::Fn {
             name,
-            args: args.into_iter().map(fold_step).collect(),
+            args: map_vec(args),
         },
         Node::Sum(terms) => Node::Sum(
             terms
@@ -68,9 +62,9 @@ fn fold_children(node: Node) -> Node {
                 })
                 .collect(),
         ),
-        Node::Product(factors) => Node::Product(factors.into_iter().map(fold_step).collect()),
+        Node::Product(xs) => Node::Product(map_vec(xs)),
+        Node::Or(xs) => Node::Or(map_vec(xs)),
         Node::Div(l, r) => Node::Div(Box::new(fold_step(*l)), Box::new(fold_step(*r))),
-        Node::Paren(inner) => Node::Paren(Box::new(fold_step(*inner))),
         Node::If { arms, default } => Node::If {
             arms: arms
                 .into_iter()
@@ -81,7 +75,7 @@ fn fold_children(node: Node) -> Node {
                 .collect(),
             default: Box::new(fold_step(*default)),
         },
-        Node::Or(conds) => Node::Or(conds.into_iter().map(fold_step).collect()),
+        other => other,
     }
 }
 
@@ -209,19 +203,13 @@ fn fold_math_fn(name: String, args: Vec<Node>) -> Node {
             && a > 0
             && a % m == 0
         {
-            return Node::MathFn {
-                name: "mod".to_string(),
-                args: vec![inner_num.clone(), Node::Int(m)],
-            };
+            return mk_math("mod", vec![inner_num.clone(), Node::Int(m)]);
         }
         // `mod(round(down, mod(X, A) / B), M)` where B * M divides A →
         // `mod(round(down, X / B), M)`: removing a multiple of A from X
         // shifts X / B by a multiple of A / B, which M divides.
         if let Some(inner) = strip_round_down_mod_div(num, m) {
-            return Node::MathFn {
-                name: "mod".to_string(),
-                args: vec![inner, Node::Int(m)],
-            };
+            return mk_math("mod", vec![inner, Node::Int(m)]);
         }
         // `mod(X * K, M)` where K divides M → `mod(X, M/K) * K`.
         if let Some((other_factor, k)) = product_with_int_factor(num)
@@ -231,24 +219,18 @@ fn fold_math_fn(name: String, args: Vec<Node>) -> Node {
         {
             let q = m / k;
             return Node::Product(vec![
-                Node::MathFn {
-                    name: "mod".to_string(),
-                    args: vec![other_factor, Node::Int(q)],
-                },
+                mk_math("mod", vec![other_factor, Node::Int(q)]),
                 Node::Int(k),
             ]);
         }
         if let Some(reduced) = reduce_mod_linear(num, m) {
             return match reduced {
                 Node::Int(v) => Node::Int(v.rem_euclid(m)),
-                reduced => Node::MathFn {
-                    name: "mod".to_string(),
-                    args: vec![reduced, Node::Int(m)],
-                },
+                reduced => mk_math("mod", vec![reduced, Node::Int(m)]),
             };
         }
     }
-    Node::MathFn { name, args }
+    mk_math(&name, args)
 }
 
 /// `a / b` of two literals, possibly under `calc()` / `(…)`.
@@ -461,13 +443,13 @@ fn strip_round_down_mod_div(node: &Node, m: i64) -> Option<Node> {
     if inner_name != "mod" || b <= 0 || a <= 0 || a % (b * m) != 0 {
         return None;
     }
-    Some(Node::MathFn {
-        name: "round".to_string(),
-        args: vec![
+    Some(mk_math(
+        "round",
+        vec![
             Node::Ident("down".to_string()),
             Node::Div(Box::new(x.clone()), Box::new(Node::Int(b))),
         ],
-    })
+    ))
 }
 
 fn peel(node: &Node) -> &Node {
@@ -512,21 +494,61 @@ fn product_with_int_factor(node: &Node) -> Option<(Node, i64)> {
 // Compare/select function folds
 // ---------------------------------------------------------------------
 
+fn mk_fn(name: &str, args: Vec<Node>) -> Node {
+    Node::Fn {
+        name: name.to_string(),
+        args,
+    }
+}
+
+fn mk_math(name: &str, args: Vec<Node>) -> Node {
+    Node::MathFn {
+        name: name.to_string(),
+        args,
+    }
+}
+
+fn one_minus(node: Node) -> Node {
+    Node::Calc(Box::new(Node::Sum(vec![
+        Term::pos(Node::Int(1)),
+        Term::neg(node),
+    ])))
+}
+
+pub(super) fn eval_helper_fn(name: &str, args: &[i64]) -> Option<i64> {
+    let b = |c: bool| Some(i64::from(c));
+    match (name, args) {
+        ("--mlo", [w]) => Some(w.rem_euclid(256)),
+        ("--mhi", [w]) => Some(w.div_euclid(256).rem_euclid(256)),
+        ("--mhalf", [x]) => Some(x.div_euclid(2)),
+        ("--mpar", [x]) => Some(x.rem_euclid(2)),
+        ("--eq", [x, y]) => b(x == y),
+        ("--ne", [x, y]) => b(x != y),
+        ("--eqz", [x]) => b(*x == 0),
+        ("--nez", [x]) => b(*x != 0),
+        ("--eq1", [x]) => b(*x == 1),
+        ("--lt", [x, y]) => b(x < y),
+        ("--ge", [x, y]) => b(x >= y),
+        _ => None,
+    }
+}
+
 fn fold_fn(name: &str, args: Vec<Node>) -> Node {
+    if let Some(ints) = args.iter().map(as_int).collect::<Option<Vec<_>>>()
+        && let Some(v) = eval_helper_fn(name, &ints)
+    {
+        return Node::Int(v);
+    }
     match (name, args.as_slice()) {
-        ("--eq1", [arg]) => fold_eq1(arg.clone()),
-        ("--eqz", [arg]) => fold_eqz(arg.clone()),
-        ("--nez", [arg]) => fold_nez(arg.clone()),
-        ("--eq", [a, b]) => fold_eq_ne(a.clone(), b.clone(), /*is_eq=*/ true),
-        ("--ne", [a, b]) => fold_eq_ne(a.clone(), b.clone(), /*is_eq=*/ false),
+        ("--eq1", [arg]) => fold_bool_unary(name, arg.clone(), false, |v| v == 1),
+        ("--eqz", [arg]) => fold_bool_unary(name, arg.clone(), true, |v| v == 0),
+        ("--nez", [arg]) => fold_bool_unary(name, arg.clone(), false, |v| v != 0),
+        ("--eq", [a, b]) => fold_eq_ne(a.clone(), b.clone(), true),
+        ("--ne", [a, b]) => fold_eq_ne(a.clone(), b.clone(), false),
         ("--sel", [c, t, f]) => fold_sel(c.clone(), t.clone(), f.clone()),
-        ("--lt", [a, b]) => fold_lt_ge(a.clone(), b.clone(), /*is_lt=*/ true),
-        ("--ge", [a, b]) => fold_lt_ge(a.clone(), b.clone(), /*is_lt=*/ false),
+        ("--lt", [a, b]) => fold_lt_ge(a.clone(), b.clone(), true),
+        ("--ge", [a, b]) => fold_lt_ge(a.clone(), b.clone(), false),
         ("--inrange", [x, lo, hi]) => fold_inrange(x.clone(), lo.clone(), hi.clone()),
-        ("--mlo", [w]) if let Some(w) = as_int(w) => Node::Int(w.rem_euclid(256)),
-        ("--mhi", [w]) if let Some(w) = as_int(w) => Node::Int(w.div_euclid(256).rem_euclid(256)),
-        ("--mhalf", [x]) if let Some(x) = as_int(x) => Node::Int(x.div_euclid(2)),
-        ("--mpar", [x]) if let Some(x) = as_int(x) => Node::Int(x.rem_euclid(2)),
         ("--hex", [x]) if let Some(x) = as_int(x) => Node::Str(hex_digit(x)),
         ("--i2char", [x]) if let Some(x) = as_int(x) => Node::Str(char_literal(x)),
         ("--cond_char", [c, v]) if let Some(c) = as_int(c) => {
@@ -536,10 +558,7 @@ fn fold_fn(name: &str, args: Vec<Node>) -> Node {
                 fold_fn("--i2char", vec![v.clone()])
             }
         }
-        _ => Node::Fn {
-            name: name.to_string(),
-            args,
-        },
+        _ => mk_fn(name, args),
     }
 }
 
@@ -577,10 +596,7 @@ fn fold_lt_ge(a: Node, b: Node, is_lt: bool) -> Node {
         return Node::Int(i64::from(!is_lt));
     }
 
-    Node::Fn {
-        name: name.to_string(),
-        args: vec![a, b],
-    }
+    mk_fn(name, vec![a, b])
 }
 
 /// `--inrange(x, lo, hi)` is `lo <= x < hi`. Literal terms of `x` move into
@@ -588,10 +604,7 @@ fn fold_lt_ge(a: Node, b: Node, is_lt: bool) -> Node {
 fn fold_inrange(x: Node, lo: Node, hi: Node) -> Node {
     let (x, off) = split_int_offset(x);
     let (Some(lo), Some(hi)) = (as_int(&lo), as_int(&hi)) else {
-        return Node::Fn {
-            name: "--inrange".to_string(),
-            args: vec![x, lo, hi],
-        };
+        return mk_fn("--inrange", vec![x, lo, hi]);
     };
     let (lo, hi) = (lo - off, hi - off);
     if hi <= lo {
@@ -601,15 +614,12 @@ fn fold_inrange(x: Node, lo: Node, hi: Node) -> Node {
     // constant, once both are known).
     let r = static_range(&x);
     if r.lo >= lo as f64 {
-        return fold_lt_ge(x, Node::Int(hi), /*is_lt=*/ true);
+        return fold_lt_ge(x, Node::Int(hi), true);
     }
     if r.hi < hi as f64 {
-        return fold_lt_ge(x, Node::Int(lo), /*is_lt=*/ false);
+        return fold_lt_ge(x, Node::Int(lo), false);
     }
-    Node::Fn {
-        name: "--inrange".to_string(),
-        args: vec![x, Node::Int(lo), Node::Int(hi)],
-    }
+    mk_fn("--inrange", vec![x, Node::Int(lo), Node::Int(hi)])
 }
 
 /// Splits `X + c` (any literal terms of a sum) into `(X, c)`.
@@ -637,66 +647,18 @@ fn split_int_offset(node: Node) -> (Node, i64) {
     (base, off)
 }
 
-fn fold_eq1(arg: Node) -> Node {
-    if let Some(n) = as_int(&arg) {
-        return Node::Int(i64::from(n == 1));
-    }
+fn fold_bool_unary(name: &str, arg: Node, invert: bool, pred: fn(i64) -> bool) -> Node {
     if is_bool_if(&arg) {
-        return arg;
+        return if invert { one_minus(arg) } else { arg };
     }
-    if let Some(mapped) = distribute_into_if(&arg, |v| i64::from(v == 1)) {
+    if let Some(mapped) = distribute_into_if(&arg, |v| i64::from(pred(v))) {
         return mapped;
     }
-    Node::Fn {
-        name: "--eq1".to_string(),
-        args: vec![arg],
-    }
-}
-
-fn fold_eqz(arg: Node) -> Node {
-    if let Some(n) = as_int(&arg) {
-        return Node::Int(i64::from(n == 0));
-    }
-    if is_bool_if(&arg) {
-        // `calc(1 - <bool>)`
-        return Node::Calc(Box::new(Node::Sum(vec![
-            Term::pos(Node::Int(1)),
-            Term::neg(arg),
-        ])));
-    }
-    if let Some(mapped) = distribute_into_if(&arg, |v| i64::from(v == 0)) {
-        return mapped;
-    }
-    Node::Fn {
-        name: "--eqz".to_string(),
-        args: vec![arg],
-    }
-}
-
-fn fold_nez(arg: Node) -> Node {
-    if let Some(n) = as_int(&arg) {
-        return Node::Int(i64::from(n != 0));
-    }
-    if is_bool_if(&arg) {
-        return arg;
-    }
-    if let Some(mapped) = distribute_into_if(&arg, |v| i64::from(v != 0)) {
-        return mapped;
-    }
-    Node::Fn {
-        name: "--nez".to_string(),
-        args: vec![arg],
-    }
+    mk_fn(name, vec![arg])
 }
 
 fn fold_eq_ne(a: Node, b: Node, is_eq: bool) -> Node {
     let name = if is_eq { "--eq" } else { "--ne" };
-
-    // Constant-constant fold.
-    if let (Some(x), Some(y)) = (as_int(&a), as_int(&b)) {
-        let eq = x == y;
-        return Node::Int(i64::from(if is_eq { eq } else { !eq }));
-    }
 
     if let Some((bool_side, lit)) = match (as_int(&a), as_int(&b)) {
         (None, Some(n)) if is_bool_if(&a) => Some((a.clone(), n)),
@@ -705,10 +667,7 @@ fn fold_eq_ne(a: Node, b: Node, is_eq: bool) -> Node {
     } {
         return match (is_eq, lit) {
             (true, 1) | (false, 0) => bool_side,
-            (true, 0) | (false, 1) => Node::Calc(Box::new(Node::Sum(vec![
-                Term::pos(Node::Int(1)),
-                Term::neg(bool_side),
-            ]))),
+            (true, 0) | (false, 1) => one_minus(bool_side),
             (true, _) => Node::Int(0),
             (false, _) => Node::Int(1),
         };
@@ -718,22 +677,10 @@ fn fold_eq_ne(a: Node, b: Node, is_eq: bool) -> Node {
     let (if_arg, k) = match (as_int(&a), as_int(&b)) {
         (Some(k), None) => (&b, k),
         (None, Some(k)) => (&a, k),
-        _ => {
-            return Node::Fn {
-                name: name.to_string(),
-                args: vec![a, b],
-            };
-        }
+        _ => return mk_fn(name, vec![a, b]),
     };
-    if let Some(mapped) =
-        distribute_into_if(if_arg, |v| i64::from(if is_eq { v == k } else { v != k }))
-    {
-        return mapped;
-    }
-    Node::Fn {
-        name: name.to_string(),
-        args: vec![a, b],
-    }
+    distribute_into_if(if_arg, |v| i64::from(if is_eq { v == k } else { v != k }))
+        .unwrap_or_else(|| mk_fn(name, vec![a, b]))
 }
 
 fn fold_sel(c: Node, t: Node, f: Node) -> Node {
@@ -755,10 +702,7 @@ fn fold_sel(c: Node, t: Node, f: Node) -> Node {
             return c;
         }
         if as_int(&t) == Some(0) && as_int(&f) == Some(1) {
-            return Node::Calc(Box::new(Node::Sum(vec![
-                Term::pos(Node::Int(1)),
-                Term::neg(c),
-            ])));
+            return one_minus(c);
         }
     }
     // `--sel(calc(1 - <bool>), t, f)` flips its branches into
@@ -771,10 +715,7 @@ fn fold_sel(c: Node, t: Node, f: Node) -> Node {
     if let Some(unwrapped) = peel_zero_preserving(&c) {
         return fold_sel(unwrapped, t, f);
     }
-    Node::Fn {
-        name: "--sel".to_string(),
-        args: vec![c, t, f],
-    }
+    mk_fn("--sel", vec![c, t, f])
 }
 
 /// Returns `Some(X)` when `node` is zero exactly when `X` is: `abs(X)`,

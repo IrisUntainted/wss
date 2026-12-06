@@ -135,11 +135,10 @@ fn external_range(name: &str) -> Range {
 /// The range of `node` from its shape alone: literals, the base template's
 /// helpers and [`external_range`], with no knowledge of other declarations.
 pub(super) fn static_range(node: &Node) -> Range {
-    let (facts, fn_ranges, scope) = (Facts::new(), HashMap::new(), Scope::default());
     Analyzer {
-        facts: &facts,
-        fn_ranges: &fn_ranges,
-        scope: &scope,
+        facts: &Facts::new(),
+        fn_ranges: &HashMap::new(),
+        scope: &Scope::default(),
     }
     .range(node)
 }
@@ -330,22 +329,16 @@ impl Analyzer<'_> {
             }
             ("sign", [x]) => Range::new(signum0(x.lo), signum0(x.hi), true),
             ("min" | "max", _) if !rs.is_empty() => {
-                let int = rs.iter().all(|r| r.int);
-                let lo = rs.iter().map(|r| r.lo);
-                let hi = rs.iter().map(|r| r.hi);
-                if name == "min" {
-                    Range::new(
-                        lo.fold(f64::INFINITY, f64::min),
-                        hi.fold(f64::INFINITY, f64::min),
-                        int,
-                    )
+                let (init, f): (f64, fn(f64, f64) -> f64) = if name == "min" {
+                    (f64::INFINITY, f64::min)
                 } else {
-                    Range::new(
-                        lo.fold(f64::NEG_INFINITY, f64::max),
-                        hi.fold(f64::NEG_INFINITY, f64::max),
-                        int,
-                    )
-                }
+                    (f64::NEG_INFINITY, f64::max)
+                };
+                Range::new(
+                    rs.iter().map(|r| r.lo).fold(init, f),
+                    rs.iter().map(|r| r.hi).fold(init, f),
+                    rs.iter().all(|r| r.int),
+                )
             }
             _ => TOP,
         }
@@ -379,27 +372,25 @@ fn collect_decls<'a>(items: &'a [Item], function: Option<&str>, out: &mut Vec<De
                 value: &d.value,
                 function: function.map(str::to_string),
             }),
-            Item::Rule(r) => collect_rule_decls(r, function, out),
-            Item::Verbatim(_) => {}
-        }
-    }
-}
-
-fn collect_rule_decls<'a>(rule: &'a Rule, function: Option<&str>, out: &mut Vec<DeclRef<'a>>) {
-    let scope = function_name(&rule.prelude).or(function);
-    match &rule.body {
-        Body::Decls(items) => {
-            for di in items {
-                if let DeclItem::Decl(d) = di {
-                    out.push(DeclRef {
-                        name: &d.name,
-                        value: &d.value,
-                        function: scope.map(str::to_string),
-                    });
+            Item::Rule(r) => {
+                let scope = function_name(&r.prelude).or(function);
+                match &r.body {
+                    Body::Decls(decls) => {
+                        for di in decls {
+                            if let DeclItem::Decl(d) = di {
+                                out.push(DeclRef {
+                                    name: &d.name,
+                                    value: &d.value,
+                                    function: scope.map(str::to_string),
+                                });
+                            }
+                        }
+                    }
+                    Body::Nested(nested) => collect_decls(nested, scope, out),
                 }
             }
+            Item::Verbatim(_) => {}
         }
-        Body::Nested(items) => collect_decls(items, scope, out),
     }
 }
 
@@ -807,23 +798,6 @@ fn substitute_text(
 /// literals (what constant substitution leaves in unparsed text, e.g. the
 /// visualizers' `rgb(--mlo(27944), ...)`).
 fn fold_literal_calls(text: &str) -> String {
-    fn eval(name: &str, a: &[i64]) -> Option<i64> {
-        let b = |c: bool| i64::from(c);
-        Some(match (name, a) {
-            ("--mlo", [w]) => w.rem_euclid(256),
-            ("--mhi", [w]) => w.div_euclid(256).rem_euclid(256),
-            ("--mhalf", [x]) => x.div_euclid(2),
-            ("--mpar", [x]) => x.rem_euclid(2),
-            ("--eq", [x, y]) => b(x == y),
-            ("--ne", [x, y]) => b(x != y),
-            ("--eqz", [x]) => b(*x == 0),
-            ("--nez", [x]) => b(*x != 0),
-            ("--eq1", [x]) => b(*x == 1),
-            ("--lt", [x, y]) => b(x < y),
-            ("--ge", [x, y]) => b(x >= y),
-            _ => return None,
-        })
-    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("--") {
@@ -840,7 +814,7 @@ fn fold_literal_calls(text: &str) -> String {
                 .split(',')
                 .map(|v| v.trim().parse().ok())
                 .collect();
-            eval(name, &vals?).map(|v| (v, name_end + 1 + close + 1))
+            super::fold::eval_helper_fn(name, &vals?).map(|v| (v, name_end + 1 + close + 1))
         });
         match folded {
             Some((v, used)) => {
