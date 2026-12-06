@@ -73,6 +73,21 @@ impl Default for EmitConfig {
     }
 }
 
+macro_rules! emit_config_accessors {
+    (get: [$($g:ident : $gt:ty),* $(,)?], with: [$($w:ident : $wt:ty),* $(,)?]) => {
+        $(pub fn $g(&self) -> $gt { self.$g })*
+        paste! {
+            $(
+                #[cfg(test)]
+                pub fn [<with_ $w>](mut self, $w: $wt) -> anyhow::Result<Self> {
+                    self.$w = $w;
+                    self.validate()
+                }
+            )*
+        }
+    };
+}
+
 impl EmitConfig {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -86,19 +101,7 @@ impl EmitConfig {
         cs_trap: bool,
         indicators: bool,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            callstack_slots_cap > 0,
-            "callstack slots cap must be greater than zero"
-        );
-        anyhow::ensure!(
-            !js_coprocessor || js_clock,
-            "js coprocessor requires js clock stepping to be enabled"
-        );
-        anyhow::ensure!(
-            !js_clock_debugger || js_clock,
-            "js clock debugger requires js clock stepping to be enabled"
-        );
-        Ok(Self {
+        Self {
             memory_bytes_cap,
             callstack_slots_cap,
             js_clock,
@@ -108,170 +111,45 @@ impl EmitConfig {
             mem_trap,
             cs_trap,
             indicators,
-        })
-    }
-
-    pub fn memory_bytes_cap(&self) -> u32 {
-        self.memory_bytes_cap
-    }
-
-    pub fn callstack_slots_cap(&self) -> usize {
-        self.callstack_slots_cap
-    }
-
-    pub fn js_clock(&self) -> bool {
-        self.js_clock
-    }
-
-    pub fn js_coprocessor(&self) -> bool {
-        self.js_coprocessor
-    }
-
-    pub fn js_clock_debugger(&self) -> bool {
-        self.js_clock_debugger
-    }
-
-    pub fn visualizers(&self) -> bool {
-        self.visualizers
-    }
-
-    pub fn mem_trap(&self) -> bool {
-        self.mem_trap
-    }
-
-    pub fn cs_trap(&self) -> bool {
-        self.cs_trap
-    }
-
-    pub fn indicators(&self) -> bool {
-        self.indicators
-    }
-
-    #[cfg(test)]
-    pub fn with_memory_bytes_cap(self, memory_bytes_cap: u32) -> anyhow::Result<Self> {
-        Self::new(
-            memory_bytes_cap,
-            self.callstack_slots_cap(),
-            self.js_clock(),
-            self.js_coprocessor(),
-            self.js_clock_debugger(),
-            self.visualizers(),
-            self.mem_trap(),
-            self.cs_trap(),
-            self.indicators(),
-        )
-    }
-
-    #[cfg(test)]
-    pub fn with_js_clock(self, js_clock: bool) -> anyhow::Result<Self> {
-        Self::new(
-            self.memory_bytes_cap(),
-            self.callstack_slots_cap(),
-            js_clock,
-            self.js_coprocessor(),
-            self.js_clock_debugger(),
-            self.visualizers(),
-            self.mem_trap(),
-            self.cs_trap(),
-            self.indicators(),
-        )
-    }
-
-    #[cfg(test)]
-    pub fn with_js_coprocessor(self, js_coprocessor: bool) -> anyhow::Result<Self> {
-        Self::new(
-            self.memory_bytes_cap(),
-            self.callstack_slots_cap(),
-            self.js_clock(),
-            js_coprocessor,
-            self.js_clock_debugger(),
-            self.visualizers(),
-            self.mem_trap(),
-            self.cs_trap(),
-            self.indicators(),
-        )
-    }
-
-    #[cfg(test)]
-    pub fn with_js_clock_debugger(self, js_clock_debugger: bool) -> anyhow::Result<Self> {
-        Self::new(
-            self.memory_bytes_cap(),
-            self.callstack_slots_cap(),
-            self.js_clock(),
-            self.js_coprocessor(),
-            js_clock_debugger,
-            self.visualizers(),
-            self.mem_trap(),
-            self.cs_trap(),
-            self.indicators(),
-        )
-    }
-}
-
-macro_rules! keep_pairs {
-    (
-        css: [$(($css_stem:ident, $css_name:literal)),* $(,)?],
-        html: [$(($html_stem:ident, $html_name:literal)),* $(,)?]
-    ) => {
-        paste! {
-            $(
-                const [<KEEP_ $css_stem _START>]: &str =
-                    concat!("/*__WSS_KEEP_", $css_name, "_START__*/");
-                const [<KEEP_ $css_stem _END>]: &str =
-                    concat!("/*__WSS_KEEP_", $css_name, "_END__*/");
-            )*
-            $(
-                const [<KEEP_ $html_stem _START>]: &str =
-                    concat!("<!--__WSS_KEEP_", $html_name, "_START__-->");
-                const [<KEEP_ $html_stem _END>]: &str =
-                    concat!("<!--__WSS_KEEP_", $html_name, "_END__-->");
-            )*
         }
-    };
-}
+        .validate()
+    }
 
-keep_pairs! {
-    css: [
-        (PROP_FB, "PROP_FB"),
-        (PROP_RA, "PROP_RA"),
-        (PROP_KB, "PROP_KB"),
-        (PROP_RNG, "PROP_RNG"),
-        (FN_SEL, "FN_SEL"),
-        (FN_EQZ, "FN_EQZ"),
-        (FN_NEZ, "FN_NEZ"),
-        (FN_EQ, "FN_EQ"),
-        (FN_NE, "FN_NE"),
-        (FN_LT, "FN_LT"),
-        (FN_GE, "FN_GE"),
-        (FN_INRANGE, "FN_INRANGE"),
-        (FN_MHALF, "FN_MHALF"),
-        (FN_MPAR, "FN_MPAR"),
-        (FN_MLO, "FN_MLO"),
-        (FN_MHI, "FN_MHI"),
-        (FN_MLOAD, "FN_MLOAD"),
-        (INDS_CSS, "INDS_CSS"),
-        (SP_IND_CSS, "SP_INDICATOR_CSS"),
-        (G0_IND_CSS, "G0_INDICATOR_CSS"),
-        (MEM_VIS_CSS, "MEM_VISUALIZER_CSS"),
-        (CS_VIS_CSS, "CS_VISUALIZER_CSS"),
-        (KB_CSS, "KB_CSS"),
-        (KB_HINT_CSS, "KB_HINT_CSS"),
-        (KB_CLK_DEFAULT, "KB_CLK_DEFAULT"),
-        (KB_INPUT_CSS, "KB_INPUT_CSS"),
-        (JS_CLOCK_DEBUGGER_CSS, "JS_CLOCK_DEBUGGER_CSS"),
-        (JS_CLOCK_DEBUGGER_RUNTIME, "JS_CLOCK_DEBUGGER_RUNTIME"),
-        (DEBUGGER_RNG, "DEBUGGER_RNG"),
-        (JS_COPROCESSOR_RUNTIME, "JS_COPROCESSOR_RUNTIME")
-    ],
-    html: [
-        (INDS_HTML, "INDS_HTML"),
-        (SP_IND_HTML, "SP_INDICATOR_HTML"),
-        (G0_IND_HTML, "G0_INDICATOR_HTML"),
-        (MEM_VIS_HTML, "MEM_VISUALIZER_HTML"),
-        (CS_VIS_HTML, "CS_VISUALIZER_HTML"),
-        (KB_HTML, "KB_HTML"),
-        (JS_CLOCK_RUNTIME, "JS_CLOCK_RUNTIME")
-    ]
+    fn validate(self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.callstack_slots_cap > 0,
+            "callstack slots cap must be greater than zero"
+        );
+        anyhow::ensure!(
+            !self.js_coprocessor || self.js_clock,
+            "js coprocessor requires js clock stepping to be enabled"
+        );
+        anyhow::ensure!(
+            !self.js_clock_debugger || self.js_clock,
+            "js clock debugger requires js clock stepping to be enabled"
+        );
+        Ok(self)
+    }
+
+    emit_config_accessors!(
+        get: [
+            memory_bytes_cap: u32,
+            callstack_slots_cap: usize,
+            js_clock: bool,
+            js_coprocessor: bool,
+            js_clock_debugger: bool,
+            visualizers: bool,
+            mem_trap: bool,
+            cs_trap: bool,
+            indicators: bool,
+        ],
+        with: [
+            memory_bytes_cap: u32,
+            js_clock: bool,
+            js_coprocessor: bool,
+            js_clock_debugger: bool,
+        ]
+    );
 }
 
 bitflags! {
@@ -463,21 +341,16 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
     let logic_css = crate::css::print_doc(&logic_doc);
     let support_css = crate::css::print_doc(&support_doc);
 
-    let html = render(BASE_HTML, PROPS_PLACEHOLDER, &props_css)?;
-    let html = render(&html, LOGIC_PLACEHOLDER, &logic_css)?;
-    let html = render(&html, SUPPORT_PLACEHOLDER, &support_css)?;
     let terminal_pcs = TrapCode::TERMINAL
         .iter()
         .map(|code| code.pc().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let html = render(&html, TERMINAL_PCS_PLACEHOLDER, &terminal_pcs)?;
     let debugger_cycles = if emitter.js_clock_debugger {
         emitter.build_debugger_cycles_json()
     } else {
         String::from("{}")
     };
-    let html = render(&html, DEBUGGER_CYCLES_PLACEHOLDER, &debugger_cycles)?;
     // Cell `byte / 2` lies in chunk `byte / (2 * READ_LOOKUP_CHUNK)`.
     let mload_read = Emitter::read_call(
         "--read_m16",
@@ -488,7 +361,17 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
             2 * READ_LOOKUP_CHUNK
         )),
     );
-    let html = render(&html, MLOAD_READ_PLACEHOLDER, &mload_read)?;
+    let mut html = BASE_HTML.to_string();
+    for (ph, rep) in [
+        (PROPS_PLACEHOLDER, props_css.as_str()),
+        (LOGIC_PLACEHOLDER, logic_css.as_str()),
+        (SUPPORT_PLACEHOLDER, support_css.as_str()),
+        (TERMINAL_PCS_PLACEHOLDER, &terminal_pcs),
+        (DEBUGGER_CYCLES_PLACEHOLDER, &debugger_cycles),
+        (MLOAD_READ_PLACEHOLDER, &mload_read),
+    ] {
+        html = render(&html, ph, rep)?;
+    }
     let html = emitter.apply_template_features(html, &[&logic_css, &support_css])?;
     Ok(map_style_bodies(&html, compact_css_run))
 }
@@ -672,8 +555,8 @@ impl<'a> Emitter<'a> {
             .map(|i| Self::cell_name("m", i, mem_hex_width))
             .collect::<Vec<_>>();
 
-        let uses_callstack = Self::scan_uses_callstack(program);
-        let (uses_exceptions, uses_exc_payload) = Self::scan_exception_usage(program);
+        let (uses_callstack, uses_exceptions, uses_exc_payload, usage) =
+            Self::scan_program(program);
         let cs_names = if uses_callstack {
             // Without recursion the call stack depth is bounded statically;
             // cells beyond it can never be touched, so don't emit them.
@@ -688,8 +571,6 @@ impl<'a> Emitter<'a> {
         } else {
             Vec::new()
         };
-
-        let usage = Self::scan_usage(program);
         // Increments use the store merge machinery: they need a store slot.
         let mut max_mem_store_slots = usize::from(usage.uses_mem_inc);
         let mut max_mem_read_slots = 0usize;
@@ -733,10 +614,9 @@ impl<'a> Emitter<'a> {
             uses_callstack,
             !program.global_init.is_empty(),
             config.visualizers(),
-            max_mem_store_slots,
-            max_mem_read_slots,
-            max_cs_store_slots,
-            max_cs_read_slots,
+            max_mem_store_slots > 0
+                || max_mem_read_slots > 0
+                || (uses_callstack && (max_cs_store_slots > 0 || max_cs_read_slots > 0)),
         );
 
         Ok(Self {
@@ -934,58 +814,33 @@ impl<'a> Emitter<'a> {
         format!("--_{}{}_{}", stage, Self::global_name(global_idx), lane)
     }
 
-    fn scan_uses_callstack(program: &Ir8Program) -> bool {
-        program.cycles.iter().any(|cycle| {
-            cycle.ops.iter().any(|op| {
-                matches!(
-                    op.kind,
-                    Inst8Kind::CsStore { .. }
-                        | Inst8Kind::CsLoad { .. }
-                        | Inst8Kind::CsStorePc { .. }
-                        | Inst8Kind::CsLoadPc { .. }
-                        | Inst8Kind::CsAlloc(_)
-                        | Inst8Kind::CsFree(_)
-                )
-            })
-        })
-    }
-
-    fn scan_exception_usage(program: &Ir8Program) -> (bool, bool) {
-        let mut uses = false;
-        let mut payload = false;
-        for cycle in &program.cycles {
-            for op in &cycle.ops {
-                match op.kind {
-                    Inst8Kind::ExcPayloadSet { .. } | Inst8Kind::ExcPayloadGet { .. } => {
-                        uses = true;
-                        payload = true;
-                    }
-                    Inst8Kind::ExcFlagSet { .. }
-                    | Inst8Kind::ExcFlagGet
-                    | Inst8Kind::ExcTagSet { .. }
-                    | Inst8Kind::ExcTagGet { .. } => uses = true,
-                    _ => {}
-                }
-                if uses && payload {
-                    return (true, true);
-                }
-            }
-        }
-        (uses, payload)
-    }
-
-    fn scan_usage(program: &Ir8Program) -> UsageScan {
+    fn scan_program(program: &Ir8Program) -> (bool, bool, bool, UsageScan) {
+        let mut uses_callstack = false;
+        let mut uses_exceptions = false;
+        let mut uses_exc_payload = false;
         let mut usage = UsageScan::default();
         for cycle in &program.cycles {
             for op in &cycle.ops {
                 match &op.kind {
+                    Inst8Kind::CsStore { .. }
+                    | Inst8Kind::CsLoad { .. }
+                    | Inst8Kind::CsStorePc { .. }
+                    | Inst8Kind::CsLoadPc { .. }
+                    | Inst8Kind::CsAlloc(_)
+                    | Inst8Kind::CsFree(_) => uses_callstack = true,
+                    Inst8Kind::ExcPayloadSet { .. } | Inst8Kind::ExcPayloadGet { .. } => {
+                        uses_exceptions = true;
+                        uses_exc_payload = true;
+                    }
+                    Inst8Kind::ExcFlagSet { .. }
+                    | Inst8Kind::ExcFlagGet
+                    | Inst8Kind::ExcTagSet { .. }
+                    | Inst8Kind::ExcTagGet { .. } => uses_exceptions = true,
                     Inst8Kind::Getchar { .. } => {
                         usage.uses_getchar = true;
                         usage.uses_ne = true;
                     }
-                    Inst8Kind::RandomByte { .. } => {
-                        usage.uses_random = true;
-                    }
+                    Inst8Kind::RandomByte { .. } => usage.uses_random = true,
                     Inst8Kind::LoadMem { .. } => {
                         usage.uses_memory_addr = true;
                         usage.uses_memory_load = true;
@@ -1010,7 +865,7 @@ impl<'a> Emitter<'a> {
                 usage.uses_eq = true;
             }
         }
-        usage
+        (uses_callstack, uses_exceptions, uses_exc_payload, usage)
     }
 
     fn compute_template_features(
@@ -1018,65 +873,39 @@ impl<'a> Emitter<'a> {
         uses_callstack: bool,
         has_globals: bool,
         visualizers: bool,
-        max_mem_store_slots: usize,
-        max_mem_read_slots: usize,
-        max_cs_store_slots: usize,
-        max_cs_read_slots: usize,
+        has_slot_eq: bool,
     ) -> TemplateFeatures {
-        let mut features = TemplateFeatures::PROP_FB
-            | TemplateFeatures::PROP_RA
-            | TemplateFeatures::FN_SEL
-            | TemplateFeatures::FN_LT
-            | TemplateFeatures::FN_MLO
-            | TemplateFeatures::FN_MHI;
-
-        if visualizers {
-            features |= TemplateFeatures::MEM_VISUALIZER;
-        }
-
-        if usage.uses_getchar {
-            features |= TemplateFeatures::PROP_KB;
-        }
-        if usage.uses_random {
-            features |= TemplateFeatures::PROP_RNG;
-        }
-        if usage.uses_memory_addr {
-            features |=
-                TemplateFeatures::FN_MHALF | TemplateFeatures::FN_MPAR | TemplateFeatures::FN_GE;
-        }
-        if usage.uses_memory_load {
-            features |= TemplateFeatures::FN_MLOAD
-                | TemplateFeatures::FN_MHALF
-                | TemplateFeatures::FN_MPAR
-                | TemplateFeatures::FN_EQZ
-                | TemplateFeatures::FN_NEZ;
-        }
-        if usage.uses_eq
-            || max_mem_store_slots > 0
-            || max_mem_read_slots > 0
-            || (uses_callstack && (max_cs_store_slots > 0 || max_cs_read_slots > 0))
-        {
-            features |= TemplateFeatures::FN_EQ | TemplateFeatures::FN_EQZ;
-        }
-        if usage.uses_ne {
-            features |=
-                TemplateFeatures::FN_NE | TemplateFeatures::FN_NEZ | TemplateFeatures::FN_EQZ;
-        }
-        if usage.uses_ge {
-            features |= TemplateFeatures::FN_GE;
-        }
-        if has_globals {
-            features |= TemplateFeatures::G0_INDICATOR;
-        }
-        if uses_callstack {
-            features |= TemplateFeatures::SP_INDICATOR;
-            if visualizers {
-                features |= TemplateFeatures::CS_VISUALIZER;
+        type F = TemplateFeatures;
+        let mut features = F::PROP_FB | F::PROP_RA | F::FN_SEL | F::FN_LT | F::FN_MLO | F::FN_MHI;
+        for (cond, flags) in [
+            (visualizers, F::MEM_VISUALIZER),
+            (usage.uses_getchar, F::PROP_KB),
+            (usage.uses_random, F::PROP_RNG),
+            (usage.uses_memory_addr, F::FN_MHALF | F::FN_MPAR | F::FN_GE),
+            (
+                usage.uses_memory_load,
+                F::FN_MLOAD | F::FN_MHALF | F::FN_MPAR | F::FN_EQZ | F::FN_NEZ,
+            ),
+            (usage.uses_eq || has_slot_eq, F::FN_EQ | F::FN_EQZ),
+            (usage.uses_ne, F::FN_NE | F::FN_NEZ | F::FN_EQZ),
+            (usage.uses_ge, F::FN_GE),
+            (has_globals, F::G0_INDICATOR),
+            (
+                uses_callstack,
+                F::SP_INDICATOR
+                    | F::FN_GE
+                    | F::FN_INRANGE
+                    | if visualizers {
+                        F::CS_VISUALIZER
+                    } else {
+                        F::empty()
+                    },
+            ),
+        ] {
+            if cond {
+                features |= flags;
             }
-            features |= TemplateFeatures::FN_GE;
-            features |= TemplateFeatures::FN_INRANGE;
         }
-
         features
     }
 
@@ -1171,71 +1000,81 @@ impl<'a> Emitter<'a> {
     }
 
     fn apply_template_features(&self, mut html: String, css: &[&str]) -> anyhow::Result<String> {
-        macro_rules! section {
-            ($keep:expr, $stem:ident) => {
-                paste! {
-                    Self::apply_marked_section(
-                        &mut html,
-                        [<KEEP_ $stem _START>],
-                        [<KEEP_ $stem _END>],
-                        $keep,
-                    )?;
-                }
-            };
-        }
+        type F = TemplateFeatures;
         let f = &(self.features | Self::helpers_called(css));
-        section!(f.contains(TemplateFeatures::PROP_FB), PROP_FB);
-        section!(f.contains(TemplateFeatures::PROP_RA), PROP_RA);
-        section!(f.contains(TemplateFeatures::PROP_KB), PROP_KB);
-        section!(f.contains(TemplateFeatures::PROP_RNG), PROP_RNG);
-        section!(f.contains(TemplateFeatures::FN_SEL), FN_SEL);
-        section!(f.contains(TemplateFeatures::FN_EQZ), FN_EQZ);
-        section!(f.contains(TemplateFeatures::FN_NEZ), FN_NEZ);
-        section!(f.contains(TemplateFeatures::FN_EQ), FN_EQ);
-        section!(f.contains(TemplateFeatures::FN_NE), FN_NE);
-        section!(f.contains(TemplateFeatures::FN_LT), FN_LT);
-        section!(f.contains(TemplateFeatures::FN_GE), FN_GE);
-        section!(f.contains(TemplateFeatures::FN_INRANGE), FN_INRANGE);
-        section!(f.contains(TemplateFeatures::FN_MHALF), FN_MHALF);
-        section!(f.contains(TemplateFeatures::FN_MPAR), FN_MPAR);
-        section!(f.contains(TemplateFeatures::FN_MLO), FN_MLO);
-        section!(f.contains(TemplateFeatures::FN_MHI), FN_MHI);
-        section!(f.contains(TemplateFeatures::FN_MLOAD), FN_MLOAD);
-        section!(self.indicators, INDS_CSS);
-        section!(self.indicators, INDS_HTML);
-        section!(
-            self.indicators && f.contains(TemplateFeatures::SP_INDICATOR),
-            SP_IND_CSS
-        );
-        section!(
-            self.indicators && f.contains(TemplateFeatures::SP_INDICATOR),
-            SP_IND_HTML
-        );
-        section!(
-            self.indicators && f.contains(TemplateFeatures::G0_INDICATOR),
-            G0_IND_CSS
-        );
-        section!(
-            self.indicators && f.contains(TemplateFeatures::G0_INDICATOR),
-            G0_IND_HTML
-        );
-        section!(f.contains(TemplateFeatures::MEM_VISUALIZER), MEM_VIS_CSS);
-        section!(f.contains(TemplateFeatures::MEM_VISUALIZER), MEM_VIS_HTML);
-        section!(f.contains(TemplateFeatures::CS_VISUALIZER), CS_VIS_CSS);
-        section!(f.contains(TemplateFeatures::CS_VISUALIZER), CS_VIS_HTML);
-        section!(f.contains(TemplateFeatures::PROP_KB), KB_CSS);
-        section!(f.contains(TemplateFeatures::PROP_KB), KB_HINT_CSS);
-        section!(f.contains(TemplateFeatures::PROP_KB), KB_CLK_DEFAULT);
-        section!(f.contains(TemplateFeatures::PROP_KB), KB_INPUT_CSS);
-        section!(f.contains(TemplateFeatures::PROP_KB), KB_HTML);
-        section!(self.js_coprocessor, JS_COPROCESSOR_RUNTIME);
-        section!(self.js_clock, JS_CLOCK_RUNTIME);
-        section!(self.js_clock_debugger, JS_CLOCK_DEBUGGER_CSS);
-        section!(self.js_clock_debugger, JS_CLOCK_DEBUGGER_RUNTIME);
-        section!(
-            self.js_clock_debugger && f.contains(TemplateFeatures::PROP_RNG),
-            DEBUGGER_RNG
-        );
+        let has = |flag| f.contains(flag);
+        for (keep, is_html, name) in [
+            (has(F::PROP_FB), false, "PROP_FB"),
+            (has(F::PROP_RA), false, "PROP_RA"),
+            (has(F::PROP_KB), false, "PROP_KB"),
+            (has(F::PROP_RNG), false, "PROP_RNG"),
+            (has(F::FN_SEL), false, "FN_SEL"),
+            (has(F::FN_EQZ), false, "FN_EQZ"),
+            (has(F::FN_NEZ), false, "FN_NEZ"),
+            (has(F::FN_EQ), false, "FN_EQ"),
+            (has(F::FN_NE), false, "FN_NE"),
+            (has(F::FN_LT), false, "FN_LT"),
+            (has(F::FN_GE), false, "FN_GE"),
+            (has(F::FN_INRANGE), false, "FN_INRANGE"),
+            (has(F::FN_MHALF), false, "FN_MHALF"),
+            (has(F::FN_MPAR), false, "FN_MPAR"),
+            (has(F::FN_MLO), false, "FN_MLO"),
+            (has(F::FN_MHI), false, "FN_MHI"),
+            (has(F::FN_MLOAD), false, "FN_MLOAD"),
+            (self.indicators, false, "INDS_CSS"),
+            (self.indicators, true, "INDS_HTML"),
+            (
+                self.indicators && has(F::SP_INDICATOR),
+                false,
+                "SP_INDICATOR_CSS",
+            ),
+            (
+                self.indicators && has(F::SP_INDICATOR),
+                true,
+                "SP_INDICATOR_HTML",
+            ),
+            (
+                self.indicators && has(F::G0_INDICATOR),
+                false,
+                "G0_INDICATOR_CSS",
+            ),
+            (
+                self.indicators && has(F::G0_INDICATOR),
+                true,
+                "G0_INDICATOR_HTML",
+            ),
+            (has(F::MEM_VISUALIZER), false, "MEM_VISUALIZER_CSS"),
+            (has(F::MEM_VISUALIZER), true, "MEM_VISUALIZER_HTML"),
+            (has(F::CS_VISUALIZER), false, "CS_VISUALIZER_CSS"),
+            (has(F::CS_VISUALIZER), true, "CS_VISUALIZER_HTML"),
+            (has(F::PROP_KB), false, "KB_CSS"),
+            (has(F::PROP_KB), false, "KB_HINT_CSS"),
+            (has(F::PROP_KB), false, "KB_CLK_DEFAULT"),
+            (has(F::PROP_KB), false, "KB_INPUT_CSS"),
+            (has(F::PROP_KB), true, "KB_HTML"),
+            (self.js_coprocessor, false, "JS_COPROCESSOR_RUNTIME"),
+            (self.js_clock, true, "JS_CLOCK_RUNTIME"),
+            (self.js_clock_debugger, false, "JS_CLOCK_DEBUGGER_CSS"),
+            (self.js_clock_debugger, false, "JS_CLOCK_DEBUGGER_RUNTIME"),
+            (
+                self.js_clock_debugger && has(F::PROP_RNG),
+                false,
+                "DEBUGGER_RNG",
+            ),
+        ] {
+            let (start, end) = if is_html {
+                (
+                    format!("<!--__WSS_KEEP_{name}_START__-->"),
+                    format!("<!--__WSS_KEEP_{name}_END__-->"),
+                )
+            } else {
+                (
+                    format!("/*__WSS_KEEP_{name}_START__*/"),
+                    format!("/*__WSS_KEEP_{name}_END__*/"),
+                )
+            };
+            Self::apply_marked_section(&mut html, &start, &end, keep)?;
+        }
         Ok(html)
     }
 }

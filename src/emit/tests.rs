@@ -1,12 +1,13 @@
 use super::test_consts::{CALLSTACK_SLOTS_CAP, MEMORY_BYTES_CAP};
 use super::*;
+use crate::ir8::{Cycle, Inst8, Pc};
 
-fn minimal_program_with_cycle(cycle: crate::ir8::Cycle) -> Ir8Program {
+fn prog(num_vregs: u16, cycles: Vec<Cycle>) -> Ir8Program {
     Ir8Program {
         entry_func: 0,
-        num_vregs: 0,
+        num_vregs,
         func_blocks: Vec::new(),
-        cycles: vec![cycle],
+        cycles,
         func_entries: Vec::new(),
         func_num_locals: Vec::new(),
         memory_end: 0,
@@ -15,12 +16,36 @@ fn minimal_program_with_cycle(cycle: crate::ir8::Cycle) -> Ir8Program {
     }
 }
 
+fn cycle(pc: u16, ops: Vec<Inst8>, terminator: Terminator8) -> Cycle {
+    Cycle {
+        pc: Pc::new(pc),
+        ops,
+        terminator,
+    }
+}
+
+fn exit_prog(num_vregs: u16, ops: Vec<Inst8>) -> Ir8Program {
+    prog(
+        num_vregs,
+        vec![cycle(0, ops, Terminator8::Exit { val: None })],
+    )
+}
+
+fn minimal_program_with_cycle(c: Cycle) -> Ir8Program {
+    prog(0, vec![c])
+}
+
 fn minimal_exit_program() -> Ir8Program {
-    minimal_program_with_cycle(crate::ir8::Cycle {
-        pc: crate::ir8::Pc::new(0),
-        ops: Vec::new(),
-        terminator: Terminator8::Exit { val: None },
-    })
+    exit_prog(0, Vec::new())
+}
+
+fn reg_word(base: u16) -> Word {
+    Word::new(
+        Val8::reg(base),
+        Val8::reg(base + 1),
+        Val8::reg(base + 2),
+        Val8::reg(base + 3),
+    )
 }
 
 fn emit_program(program: &Ir8Program) -> anyhow::Result<String> {
@@ -33,7 +58,7 @@ fn emit_program_with_config(program: &Ir8Program, config: EmitConfig) -> anyhow:
 
 fn register_exprs(count: u16) -> HashMap<u16, String> {
     (0..count)
-        .map(|idx| (idx, format!("var(--r{})", idx)))
+        .map(|idx| (idx, format!("var(--r{idx})")))
         .collect()
 }
 
@@ -62,50 +87,32 @@ fn expr_byte_hex_masks_input_to_single_byte() {
 
 #[test]
 fn expr_add32_byte_reads_only_required_prefix_bytes() {
-    let lhs = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
-    let rhs = Word::new(Val8::reg(4), Val8::reg(5), Val8::reg(6), Val8::reg(7));
-    let now = HashMap::new();
-
-    let expr = Emitter::add32_byte_expr(&now, lhs, rhs, 1);
-
-    assert!(expr.contains("var(--_1r0)"));
-    assert!(expr.contains("var(--_1r1)"));
-    assert!(expr.contains("var(--_1r4)"));
-    assert!(expr.contains("var(--_1r5)"));
-    assert!(!expr.contains("var(--_1r2)"));
-    assert!(!expr.contains("var(--_1r3)"));
-    assert!(!expr.contains("var(--_1r6)"));
-    assert!(!expr.contains("var(--_1r7)"));
+    let expr = Emitter::add32_byte_expr(&HashMap::new(), reg_word(0), reg_word(4), 1);
+    for r in [0, 1, 4, 5] {
+        assert!(expr.contains(&format!("var(--_1r{r})")));
+    }
+    for r in [2, 3, 6, 7] {
+        assert!(!expr.contains(&format!("var(--_1r{r})")));
+    }
     assert!(expr.contains("/ 256"));
 }
 
 #[test]
 fn expr_sub32_byte_reads_only_required_prefix_bytes() {
-    let lhs = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
-    let rhs = Word::new(Val8::reg(4), Val8::reg(5), Val8::reg(6), Val8::reg(7));
-    let now = HashMap::new();
-
-    let expr = Emitter::sub32_byte_expr(&now, lhs, rhs, 2);
-
-    assert!(expr.contains("var(--_1r0)"));
-    assert!(expr.contains("var(--_1r1)"));
-    assert!(expr.contains("var(--_1r2)"));
-    assert!(expr.contains("var(--_1r4)"));
-    assert!(expr.contains("var(--_1r5)"));
-    assert!(expr.contains("var(--_1r6)"));
-    assert!(!expr.contains("var(--_1r3)"));
-    assert!(!expr.contains("var(--_1r7)"));
+    let expr = Emitter::sub32_byte_expr(&HashMap::new(), reg_word(0), reg_word(4), 2);
+    for r in [0, 1, 2, 4, 5, 6] {
+        assert!(expr.contains(&format!("var(--_1r{r})")));
+    }
+    for r in [3, 7] {
+        assert!(!expr.contains(&format!("var(--_1r{r})")));
+    }
     // The borrow into lane 2 is one flat expression over the low 16 bits.
     assert!(expr.contains("/ 65536"));
 }
 
 #[test]
 fn expr_add32_byte_folds_literal_carry_terms() {
-    let lhs = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
-    let rhs = Word::from_u32_imm(1);
-    let now = HashMap::new();
-
-    let expr = Emitter::add32_byte_expr(&now, lhs, rhs, 3);
+    let expr = Emitter::add32_byte_expr(&HashMap::new(), reg_word(0), Word::from_u32_imm(1), 3);
 
     // One flat carry over the low 24 bits; the immediate's bytes fold into a
     // single constant instead of per-byte terms.
@@ -116,30 +123,23 @@ fn expr_add32_byte_folds_literal_carry_terms() {
 
 #[test]
 fn expr_word_hex_is_big_endian_without_u32_widening() {
-    let mut now = HashMap::new();
-    now.insert(10, "var(--b0)".to_string());
-    now.insert(11, "var(--b1)".to_string());
-    now.insert(12, "var(--b2)".to_string());
-    now.insert(13, "var(--b3)".to_string());
-
-    let word = Word::new(Val8::reg(10), Val8::reg(11), Val8::reg(12), Val8::reg(13));
-    let expr = Emitter::word_hex_expr(&now, word);
+    let now: HashMap<u16, String> = (0..4u16)
+        .map(|i| (10 + i, format!("var(--b{i})")))
+        .collect();
+    let expr = Emitter::word_hex_expr(&now, reg_word(10));
 
     assert!(expr.starts_with("\"0x\" "));
-    let p3 = expr.find("var(--b3)").unwrap();
-    let p2 = expr.find("var(--b2)").unwrap();
-    let p1 = expr.find("var(--b1)").unwrap();
-    let p0 = expr.find("var(--b0)").unwrap();
-    assert!(p3 < p2 && p2 < p1 && p1 < p0);
+    let pos: Vec<_> = [3, 2, 1, 0]
+        .into_iter()
+        .map(|i| expr.find(&format!("var(--b{i})")).unwrap())
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]));
 }
 
 #[test]
 fn eval_builtin_division_entries_trap_when_js_coprocessor_is_disabled() {
     let program = minimal_exit_program();
     let emitter = Emitter::new(&program, EmitConfig::default()).expect("emitter should initialize");
-
-    let lhs = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
-    let rhs = Word::new(Val8::reg(4), Val8::reg(5), Val8::reg(6), Val8::reg(7));
     let now = register_exprs(8);
 
     for builtin in [
@@ -148,7 +148,7 @@ fn eval_builtin_division_entries_trap_when_js_coprocessor_is_disabled() {
         BuiltinId::DivS32,
         BuiltinId::RemS32,
     ] {
-        let (ret, trap) = emitter.eval_builtin(builtin, &[lhs, rhs], &now);
+        let (ret, trap) = emitter.eval_builtin(builtin, &[reg_word(0), reg_word(4)], &now);
         assert_eq!(trap, "1", "builtin {:?} should hard-trap", builtin);
         assert_eq!(ret, ["0", "0", "0", "0"]);
     }
@@ -164,12 +164,10 @@ fn eval_builtin_division_uses_js_coprocessor_channel_when_enabled() {
             .expect("test config should be valid"),
     )
     .expect("emitter should initialize");
-
-    let lhs = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
-    let rhs = Word::new(Val8::reg(4), Val8::reg(5), Val8::reg(6), Val8::reg(7));
     let now = register_exprs(8);
+    let args = [reg_word(0), reg_word(4)];
 
-    let (ret, trap) = emitter.eval_builtin(BuiltinId::DivU32, &[lhs, rhs], &now);
+    let (ret, trap) = emitter.eval_builtin(BuiltinId::DivU32, &args, &now);
     assert_eq!(
         ret,
         [
@@ -181,7 +179,7 @@ fn eval_builtin_division_uses_js_coprocessor_channel_when_enabled() {
     );
     assert_eq!(trap, "--lt(var(--cop_o0), 0)");
 
-    let (_, shift_trap) = emitter.eval_builtin(BuiltinId::Shl32, &[lhs, rhs], &now);
+    let (_, shift_trap) = emitter.eval_builtin(BuiltinId::Shl32, &args, &now);
     assert_eq!(shift_trap, "0");
 }
 
@@ -189,15 +187,12 @@ fn eval_builtin_division_uses_js_coprocessor_channel_when_enabled() {
 fn eval_builtin_clz_ctz_css_path_never_traps() {
     let program = minimal_exit_program();
     let emitter = Emitter::new(&program, EmitConfig::default()).expect("emitter should initialize");
-
-    let lhs = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
     let now = register_exprs(4);
 
-    let (_, clz_trap) = emitter.eval_builtin(BuiltinId::Clz32, &[lhs], &now);
-    assert_eq!(clz_trap, "0");
-
-    let (_, ctz_trap) = emitter.eval_builtin(BuiltinId::Ctz32, &[lhs], &now);
-    assert_eq!(ctz_trap, "0");
+    for b in [BuiltinId::Clz32, BuiltinId::Ctz32] {
+        let (_, trap) = emitter.eval_builtin(b, &[reg_word(0)], &now);
+        assert_eq!(trap, "0");
+    }
 }
 
 #[test]
@@ -354,148 +349,116 @@ fn emit_rejects_missing_template_placeholder() {
 
 #[test]
 fn emit_rejects_unbalanced_keep_markers() {
-    let mut html = format!("{}\ncontent\n", super::KEEP_FN_SEL_START);
-    let err = super::Emitter::apply_marked_section(
-        &mut html,
-        super::KEEP_FN_SEL_START,
-        super::KEEP_FN_SEL_END,
-        true,
-    )
-    .expect_err("unbalanced keep markers should fail");
+    let start = "/*__WSS_KEEP_FN_SEL_START__*/";
+    let end = "/*__WSS_KEEP_FN_SEL_END__*/";
+    let mut html = format!("{start}\ncontent\n");
+    let err = super::Emitter::apply_marked_section(&mut html, start, end, true)
+        .expect_err("unbalanced keep markers should fail");
     assert!(format!("{err:#}").contains("marker counts differ"));
 }
 
 #[test]
 fn emit_html_memory_visualizer_tracks_read_and_write_slots() {
     let addr = crate::ir8::Addr::new(Val8::reg(0), Val8::reg(1));
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 3,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![
-                // Unknown address and value, so the cell is really written.
-                crate::ir8::Inst8::with_dst(Val8::reg(0), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(1), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(2), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(
-                    Val8::reg(2),
-                    Inst8Kind::LoadMem {
-                        base: 0,
-                        addr,
-                        lane: 0,
-                    },
-                ),
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: 0,
-                    addr,
-                    lane: 1,
-                    val: Val8::reg(2),
-                }),
-            ],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
-
-    let html = emit_program(&program).expect("emit should succeed");
-    assert!(html.contains("--mri0:"));
-    assert!(html.contains("--mro0:"));
-    assert!(html.contains("--mvh-0"));
-    assert!(html.contains(".memvis::before {"));
-    // Loads read the store snapshot (the merge's `prev`), never the execute
-    // snapshot, which already holds this cycle's stores.
-    assert!(html.contains("style(--i: 0): var(--_2m000, 0)"), "{}", html);
-    assert!(!html.contains("style(--i: 0): var(--_0m000)"));
-    // The visualizer reads the execute snapshot: cells have no declaration.
-    assert!(html.contains("hsl(0 0% calc(--mhi(var(--_0m000)) * 100% / 255))"));
-    assert!(html.contains("hsl(0 0% calc(--mlo(var(--_0m000)) * 100% / 255))"));
-}
-
-#[test]
-fn emit_html_callstack_visualizer_tracks_read_and_write_slots() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 1,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![
-                crate::ir8::Inst8::no_dst(Inst8Kind::CsStore {
-                    offset: 0,
-                    val: Val8::reg(0),
-                }),
-                crate::ir8::Inst8::with_dst(Val8::reg(0), Inst8Kind::CsLoad { offset: 0 }),
-            ],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
-
-    let html = emit_program(&program).expect("emit should succeed");
-    let cs0_name = Emitter::cell_name("cs", 0, Emitter::cell_offset_hex_width(CALLSTACK_SLOTS_CAP));
-    let cs0_prev = Emitter::shadow_name(2, &cs0_name);
-    assert!(html.contains(".csvis { width:"));
-    assert!(html.contains("--cri0:"));
-    assert!(html.contains("--cro0:"));
-    assert!(html.contains("--csh-0"));
-    assert!(html.contains("#ind-sp::before"));
-    assert!(html.contains("id=\"ind-sp\""));
-    // No globals: the G0 indicator would read undefined `--g0_*` lanes.
-    assert!(!html.contains("#ind-g0::before"));
-    assert!(!html.contains("id=\"ind-g0\""));
-    assert!(
-        html.contains("@function --csmerge(--idx <integer>, --prev <integer>) returns <integer>")
-    );
-    assert!(html.contains("style(--ctl0: var(--idx))"));
-    assert!(
-        html.contains("--cswdp0: var(--nb, 0) var(--na, if(style(--cswdp_any: 0): 0; else: if(")
-    );
-    assert!(html.contains("@property --cswdp0 { syntax: \"<integer>\";"));
-    assert!(html.contains("--cswdps0: var(--nb, 0) var(--na, if(style(--cswdp0: 0): ));"));
-    assert!(html.contains("--cswdpk0: var(--nb, 0) var(--na, if(not style(--cswdp0: 0): ));"));
-    assert!(html.contains(&format!(
-        "{}: var(--cswdps0, --csmerge(0, var({}, 0))) var(--cswdpk0, var({}, 0));",
-        Emitter::shadow_name(0, &cs0_name),
-        cs0_prev,
-        cs0_prev
-    )));
-}
-
-#[test]
-fn emit_html_mload_helper_avoids_local_aliasing() {
-    let addr = crate::ir8::Addr::new(Val8::reg(0), Val8::reg(1));
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 2,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![crate::ir8::Inst8::with_dst(
-                Val8::reg(0),
+    let program = exit_prog(
+        3,
+        vec![
+            // Unknown address and value, so the cell is really written.
+            Inst8::with_dst(Val8::reg(0), Inst8Kind::RandomByte { lane: 0 }),
+            Inst8::with_dst(Val8::reg(1), Inst8Kind::RandomByte { lane: 0 }),
+            Inst8::with_dst(Val8::reg(2), Inst8Kind::RandomByte { lane: 0 }),
+            Inst8::with_dst(
+                Val8::reg(2),
                 Inst8Kind::LoadMem {
                     base: 0,
                     addr,
                     lane: 0,
                 },
-            )],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+            ),
+            Inst8::no_dst(Inst8Kind::StoreMem {
+                base: 0,
+                addr,
+                lane: 1,
+                val: Val8::reg(2),
+            }),
+        ],
+    );
+
+    let html = emit_program(&program).expect("emit should succeed");
+    for s in [
+        "--mri0:",
+        "--mro0:",
+        "--mvh-0",
+        ".memvis::before {",
+        // Loads read the store snapshot (the merge's `prev`), never the execute
+        // snapshot, which already holds this cycle's stores.
+        "style(--i: 0): var(--_2m000, 0)",
+        // The visualizer reads the execute snapshot: cells have no declaration.
+        "hsl(0 0% calc(--mhi(var(--_0m000)) * 100% / 255))",
+        "hsl(0 0% calc(--mlo(var(--_0m000)) * 100% / 255))",
+    ] {
+        assert!(html.contains(s), "missing {s} in:\n{html}");
+    }
+    assert!(!html.contains("style(--i: 0): var(--_0m000)"));
+}
+
+#[test]
+fn emit_html_callstack_visualizer_tracks_read_and_write_slots() {
+    let program = exit_prog(
+        1,
+        vec![
+            Inst8::no_dst(Inst8Kind::CsStore {
+                offset: 0,
+                val: Val8::reg(0),
+            }),
+            Inst8::with_dst(Val8::reg(0), Inst8Kind::CsLoad { offset: 0 }),
+        ],
+    );
+
+    let html = emit_program(&program).expect("emit should succeed");
+    let cs0_name = Emitter::cell_name("cs", 0, Emitter::cell_offset_hex_width(CALLSTACK_SLOTS_CAP));
+    let cs0_prev = Emitter::shadow_name(2, &cs0_name);
+    for s in [
+        ".csvis { width:",
+        "--cri0:",
+        "--cro0:",
+        "--csh-0",
+        "#ind-sp::before",
+        "id=\"ind-sp\"",
+        "@function --csmerge(--idx <integer>, --prev <integer>) returns <integer>",
+        "style(--ctl0: var(--idx))",
+        "--cswdp0: var(--nb, 0) var(--na, if(style(--cswdp_any: 0): 0; else: if(",
+        "@property --cswdp0 { syntax: \"<integer>\";",
+        "--cswdps0: var(--nb, 0) var(--na, if(style(--cswdp0: 0): ));",
+        "--cswdpk0: var(--nb, 0) var(--na, if(not style(--cswdp0: 0): ));",
+        &format!(
+            "{}: var(--cswdps0, --csmerge(0, var({}, 0))) var(--cswdpk0, var({}, 0));",
+            Emitter::shadow_name(0, &cs0_name),
+            cs0_prev,
+            cs0_prev
+        ),
+    ] {
+        assert!(html.contains(s), "missing {s}");
+    }
+    // No globals: the G0 indicator would read undefined `--g0_*` lanes.
+    assert!(!html.contains("#ind-g0::before"));
+    assert!(!html.contains("id=\"ind-g0\""));
+}
+
+#[test]
+fn emit_html_mload_helper_avoids_local_aliasing() {
+    let addr = crate::ir8::Addr::new(Val8::reg(0), Val8::reg(1));
+    let program = exit_prog(
+        2,
+        vec![Inst8::with_dst(
+            Val8::reg(0),
+            Inst8Kind::LoadMem {
+                base: 0,
+                addr,
+                lane: 0,
+            },
+        )],
+    );
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("@function --mload(--byte <number>) returns <integer>"));
     // The read function takes the chunk directly: no dispatch wrapper.
@@ -503,58 +466,36 @@ fn emit_html_mload_helper_avoids_local_aliasing() {
     assert!(!html.contains("--cell: --read_m16"));
 }
 
+fn random_byte_program() -> Ir8Program {
+    exit_prog(
+        1,
+        vec![Inst8::with_dst(
+            Val8::reg(0),
+            Inst8Kind::RandomByte { lane: 0 },
+        )],
+    )
+}
+
 #[test]
 fn emit_html_includes_rng_when_random_is_used() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 1,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![crate::ir8::Inst8::with_dst(
-                Val8::reg(0),
-                Inst8Kind::RandomByte { lane: 0 },
-            )],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
-    let html = emit_program(&program).expect("emit should succeed");
-    assert!(html.contains("@property --rng0"));
-    assert!(html.contains("@property --rng3"));
-    assert!(html.contains("@keyframes rng-roll-0"));
-    assert!(html.contains("rng-roll-0 257ms steps(256, jump-end) infinite"));
-    assert!(html.contains("mod(calc(var(--rng0, 0) * var(--rng1, 0) + var(--rng2, 0) + 1), 256)"));
+    let html = emit_program(&random_byte_program()).expect("emit should succeed");
+    for s in [
+        "@property --rng0",
+        "@property --rng3",
+        "@keyframes rng-roll-0",
+        "rng-roll-0 257ms steps(256, jump-end) infinite",
+        "mod(calc(var(--rng0, 0) * var(--rng1, 0) + var(--rng2, 0) + 1), 256)",
+    ] {
+        assert!(html.contains(s));
+    }
     // Debugger is off by default in tests; the rand inspector should NOT
     // appear in this baseline (covered separately when both flags on).
 }
 
 #[test]
 fn emit_html_includes_debugger_rng_when_random_used_and_debugger_on() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 1,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![crate::ir8::Inst8::with_dst(
-                Val8::reg(0),
-                Inst8Kind::RandomByte { lane: 0 },
-            )],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
     let html = emit_program_with_config(
-        &program,
+        &random_byte_program(),
         EmitConfig::default()
             .with_js_clock_debugger(true)
             .expect("test config should be valid"),
@@ -567,74 +508,55 @@ fn emit_html_includes_debugger_rng_when_random_used_and_debugger_on() {
 
 #[test]
 fn emit_html_wait_input_is_constant_when_getchar_is_unused() {
-    let program = minimal_exit_program();
-    let html = emit_program(&program).expect("emit should succeed");
+    let html = emit_program(&minimal_exit_program()).expect("emit should succeed");
     assert!(html.contains("--wait_input: 0;"));
 }
 
 #[test]
 fn emit_html_includes_keyboard_ui_when_getchar_is_used() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 1,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![crate::ir8::Inst8::with_dst(
-                Val8::reg(0),
-                Inst8Kind::Getchar { blocking: true },
-            )],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+    let program = exit_prog(
+        1,
+        vec![Inst8::with_dst(
+            Val8::reg(0),
+            Inst8Kind::Getchar { blocking: true },
+        )],
+    );
     let html = emit_program(&program).expect("emit should succeed");
-    assert!(html.contains("@property --kb"));
-    assert!(html.contains("@property --wait_input"));
-    assert!(html.contains("--wait_input: var(--nb, 0) var(--na, if("));
-    assert!(html.contains("--eq(var(--kb), -1)"));
-    assert!(html.contains("@function --eqz(--a <number>) returns <integer>"));
-    assert!(html.contains("@function --ne(--a <number>, --b <number>) returns <integer>"));
-    assert!(html.contains("class=\"kb\""));
-    assert!(html.contains("class=\"input-hint\""));
-    assert!(html.contains("data-key=\"32\""));
-    assert!(html.contains(".unsupported { --support: --support-test(); display: if(style(--support:2):none; else:flex); position: fixed; inset: 0; z-index: 100;"));
+    for s in [
+        "@property --kb",
+        "@property --wait_input",
+        "--wait_input: var(--nb, 0) var(--na, if(",
+        "--eq(var(--kb), -1)",
+        "@function --eqz(--a <number>) returns <integer>",
+        "@function --ne(--a <number>, --b <number>) returns <integer>",
+        "class=\"kb\"",
+        "class=\"input-hint\"",
+        "data-key=\"32\"",
+        ".unsupported { --support: --support-test(); display: if(style(--support:2):none; else:flex); position: fixed; inset: 0; z-index: 100;",
+    ] {
+        assert!(html.contains(s));
+    }
 }
 
 #[test]
 fn emit_html_includes_ne_helper_when_clz_builtin_is_used() {
-    let arg = Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3));
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 4,
-        func_blocks: Vec::new(),
-        cycles: vec![
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(0),
-                ops: Vec::new(),
-                terminator: Terminator8::CallSetup {
+    let arg = reg_word(0);
+    let program = prog(
+        4,
+        vec![
+            cycle(
+                0,
+                Vec::new(),
+                Terminator8::CallSetup {
                     callee_entry: CallTarget::Builtin(BuiltinId::Clz32),
-                    cont: crate::ir8::Pc::new(1),
+                    cont: Pc::new(1),
                     args: vec![arg],
                     callee_arg_vregs: vec![arg],
                 },
-            },
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(1),
-                ops: Vec::new(),
-                terminator: Terminator8::Exit { val: None },
-            },
+            ),
+            cycle(1, Vec::new(), Terminator8::Exit { val: None }),
         ],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+    );
 
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("@function --eqz(--a <number>) returns <integer>"));
@@ -643,49 +565,19 @@ fn emit_html_includes_ne_helper_when_clz_builtin_is_used() {
 
 #[test]
 fn emit_html_untouched_registers_emit_no_empty_if() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 8,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: Vec::new(),
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
-    let html = emit_program(&program).expect("emit should succeed");
+    let html = emit_program(&exit_prog(8, Vec::new())).expect("emit should succeed");
     assert!(!html.contains("--r7: if(else:"));
 }
 
 #[test]
 fn emit_html_pc_fallback_increments_for_trivial_fallthrough() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 0,
-        func_blocks: Vec::new(),
-        cycles: vec![
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(0),
-                ops: Vec::new(),
-                terminator: Terminator8::Goto(crate::ir8::Pc::new(1)),
-            },
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(1),
-                ops: Vec::new(),
-                terminator: Terminator8::Exit { val: None },
-            },
+    let program = prog(
+        0,
+        vec![
+            cycle(0, Vec::new(), Terminator8::Goto(Pc::new(1))),
+            cycle(1, Vec::new(), Terminator8::Exit { val: None }),
         ],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+    );
 
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("--sel(--lt(var(--_1pc), 0), var(--_1pc), calc(var(--_1pc) + 1))"));
@@ -694,38 +586,27 @@ fn emit_html_pc_fallback_increments_for_trivial_fallthrough() {
 #[test]
 fn emit_html_pc_keeps_explicit_arm_when_cycle_has_trap_guard() {
     let addr = crate::ir8::Addr::new(Val8::reg(0), Val8::reg(1));
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 2,
-        func_blocks: Vec::new(),
-        cycles: vec![
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(0),
-                ops: vec![
+    let program = prog(
+        2,
+        vec![
+            cycle(
+                0,
+                vec![
                     // Unknown address, so the bounds trap cannot fold away.
-                    crate::ir8::Inst8::with_dst(Val8::reg(0), Inst8Kind::RandomByte { lane: 0 }),
-                    crate::ir8::Inst8::with_dst(Val8::reg(1), Inst8Kind::RandomByte { lane: 1 }),
-                    crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
+                    Inst8::with_dst(Val8::reg(0), Inst8Kind::RandomByte { lane: 0 }),
+                    Inst8::with_dst(Val8::reg(1), Inst8Kind::RandomByte { lane: 1 }),
+                    Inst8::no_dst(Inst8Kind::StoreMem {
                         base: 0,
                         addr,
                         lane: 0,
                         val: Val8::reg(0),
                     }),
                 ],
-                terminator: Terminator8::Goto(crate::ir8::Pc::new(1)),
-            },
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(1),
-                ops: Vec::new(),
-                terminator: Terminator8::Exit { val: None },
-            },
+                Terminator8::Goto(Pc::new(1)),
+            ),
+            cycle(1, Vec::new(), Terminator8::Exit { val: None }),
         ],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+    );
 
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("style(--_1pc: 0): --sel("));
@@ -733,162 +614,66 @@ fn emit_html_pc_keeps_explicit_arm_when_cycle_has_trap_guard() {
 
 #[test]
 fn emit_html_globals_emit_all_lanes_on_single_line_per_global() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 0,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: Vec::new(),
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: vec![0x1122_3344],
-    };
+    let mut program = minimal_exit_program();
+    program.global_init = vec![0x1122_3344];
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("#ind-g0::before"));
     assert!(html.contains("id=\"ind-g0\""));
 
-    let g0_lane0 = Emitter::global_lane_name(0, 0);
-    let g0_lane1 = Emitter::global_lane_name(0, 1);
-    let g0_lane2 = Emitter::global_lane_name(0, 2);
-    let g0_lane3 = Emitter::global_lane_name(0, 3);
-    let _1g0_lane0 = Emitter::staged_global_lane_name(1, 0, 0);
-    let _1g0_lane1 = Emitter::staged_global_lane_name(1, 0, 1);
-    let _1g0_lane2 = Emitter::staged_global_lane_name(1, 0, 2);
-    let _1g0_lane3 = Emitter::staged_global_lane_name(1, 0, 3);
-    let _2g0_lane0 = Emitter::staged_global_lane_name(2, 0, 0);
-    let _2g0_lane1 = Emitter::staged_global_lane_name(2, 0, 1);
-    let _2g0_lane2 = Emitter::staged_global_lane_name(2, 0, 2);
-    let _2g0_lane3 = Emitter::staged_global_lane_name(2, 0, 3);
-    let _0g0_lane0 = Emitter::staged_global_lane_name(0, 0, 0);
-    let _0g0_lane1 = Emitter::staged_global_lane_name(0, 0, 1);
-    let _0g0_lane2 = Emitter::staged_global_lane_name(0, 0, 2);
-    let _0g0_lane3 = Emitter::staged_global_lane_name(0, 0, 3);
+    let lanes = [0, 1, 2, 3];
+    let g0 = lanes.map(|l| Emitter::global_lane_name(0, l));
+    let _2g0 = lanes.map(|l| Emitter::staged_global_lane_name(2, 0, l));
+    let _0g0 = lanes.map(|l| Emitter::staged_global_lane_name(0, 0, l));
 
     let g_props = html
         .lines()
-        .find(|line| line.contains(&format!("@property {}", g0_lane0)))
+        .find(|line| line.contains(&format!("@property {}", g0[0])))
         .expect("missing global properties line");
-    assert!(g_props.contains(&format!("@property {}", g0_lane1)));
-    assert!(g_props.contains(&format!("@property {}", g0_lane2)));
-    assert!(g_props.contains(&format!("@property {}", g0_lane3)));
-
-    // Each `--_1g0_N: var(--_2g0_N, …)` shadow is read exactly once
-    // (from `--gN_M: var(--_1gN_M);`), so single-use inlining drops the
-    // shadow and the `--g0_N: var(--_2g0_N, …)` line below carries the
-    // fallback chain directly.
-    let _ = _1g0_lane0;
-    let _ = _1g0_lane1;
-    let _ = _1g0_lane2;
-    let _ = _1g0_lane3;
-
     let g_line = html
         .lines()
-        .find(|line| line.contains(&format!("{}:", g0_lane0)))
+        .find(|line| line.contains(&format!("{}:", g0[0])))
         .expect("missing --g line");
-    assert!(g_line.contains(&format!("{}:", g0_lane1)));
-    assert!(g_line.contains(&format!("{}:", g0_lane2)));
-    assert!(g_line.contains(&format!("{}:", g0_lane3)));
-
     let g_store = html
         .lines()
-        .find(|line| line.contains(&format!("{}: var({}", _2g0_lane0, _0g0_lane0)))
+        .find(|line| line.contains(&format!("{}: var({}", _2g0[0], _0g0[0])))
         .expect("missing _2g line");
-    assert!(g_store.contains(&_2g0_lane1));
-    assert!(g_store.contains(&_2g0_lane2));
-    assert!(g_store.contains(&_2g0_lane3));
-    assert!(g_store.contains(&format!("var({})", _0g0_lane0)));
-    assert!(g_store.contains(&format!("var({})", _0g0_lane1)));
-    assert!(g_store.contains(&format!("var({})", _0g0_lane2)));
-    assert!(g_store.contains(&format!("var({})", _0g0_lane3)));
-
     let g_exec = html
         .lines()
-        .find(|line| line.contains(&_0g0_lane0))
+        .find(|line| line.contains(&_0g0[0]))
         .expect("missing _0g line");
-    assert!(g_exec.contains(&_0g0_lane1));
-    assert!(g_exec.contains(&_0g0_lane2));
-    assert!(g_exec.contains(&_0g0_lane3));
-
-    // After single-use inlining the `--_1g0_N` chain element disappears
-    // and the `--g0_N` decl line carries the `var(--_2g0_N, init)`
-    // fallback values directly.
     let g_public = html
         .lines()
-        .find(|line| line.contains(&format!("{}: var(", g0_lane0)))
+        .find(|line| line.contains(&format!("{}: var(", g0[0])))
         .expect("missing public --g0 line");
-    assert!(g_public.contains(&format!("var({}, 68)", _2g0_lane0)));
-    assert!(g_public.contains(&format!("var({}, 51)", _2g0_lane1)));
-    assert!(g_public.contains(&format!("var({}, 34)", _2g0_lane2)));
-    assert!(g_public.contains(&format!("var({}, 17)", _2g0_lane3)));
+
+    for (l, init) in [(0, 68), (1, 51), (2, 34), (3, 17)] {
+        assert!(g_props.contains(&format!("@property {}", g0[l])));
+        assert!(g_line.contains(&format!("{}:", g0[l])));
+        assert!(g_store.contains(&_2g0[l]));
+        assert!(g_store.contains(&format!("var({})", _0g0[l])));
+        assert!(g_exec.contains(&_0g0[l]));
+        assert!(g_public.contains(&format!("var({}, {init})", _2g0[l])));
+    }
 }
 
 #[test]
 fn emit_html_memory_store_merge_expr_stays_compact() {
     let addr = crate::ir8::Addr::new(Val8::reg(10), Val8::reg(11));
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 16,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![
-                // Unknown address and values, so the cell is really written.
-                crate::ir8::Inst8::with_dst(Val8::reg(10), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(11), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(12), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(13), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(14), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::with_dst(Val8::reg(15), Inst8Kind::RandomByte { lane: 0 }),
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: 0,
-                    addr,
-                    lane: 0,
-                    val: Val8::reg(12),
-                }),
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: 0,
-                    addr,
-                    lane: 1,
-                    val: Val8::reg(13),
-                }),
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: 0,
-                    addr,
-                    lane: 2,
-                    val: Val8::reg(14),
-                }),
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: 0,
-                    addr,
-                    lane: 3,
-                    val: Val8::reg(15),
-                }),
-            ],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
-
-    let html = emit_program(&program).expect("emit should succeed");
-    let m0_name = Emitter::cell_name(
-        "m",
-        0,
-        Emitter::cell_offset_hex_width((MEMORY_BYTES_CAP as usize).div_ceil(2)),
-    );
-    let m1_name = Emitter::cell_name(
-        "m",
-        1,
-        Emitter::cell_offset_hex_width((MEMORY_BYTES_CAP as usize).div_ceil(2)),
-    );
+    let mut ops: Vec<Inst8> = (10..16)
+        .map(|r| Inst8::with_dst(Val8::reg(r), Inst8Kind::RandomByte { lane: 0 }))
+        .collect();
+    ops.extend((0..4u8).map(|lane| {
+        Inst8::no_dst(Inst8Kind::StoreMem {
+            base: 0,
+            addr,
+            lane,
+            val: Val8::reg(12 + u16::from(lane)),
+        })
+    }));
+    let html = emit_program(&exit_prog(16, ops)).expect("emit should succeed");
+    let w = Emitter::cell_offset_hex_width((MEMORY_BYTES_CAP as usize).div_ceil(2));
+    let m0_name = Emitter::cell_name("m", 0, w);
+    let m1_name = Emitter::cell_name("m", 1, w);
     let m0_start = html
         .find(&format!("{}: ", Emitter::shadow_name(0, &m0_name)))
         .expect("must emit first memory cell");
@@ -909,34 +694,19 @@ fn emit_html_memory_store_merge_expr_stays_compact() {
 #[test]
 fn emit_html_memory_store_merge_expr_flattens_slot_conditions() {
     let addr = crate::ir8::Addr::new(Val8::reg(10), Val8::reg(11));
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 16,
-        func_blocks: Vec::new(),
-        cycles: vec![crate::ir8::Cycle {
-            pc: crate::ir8::Pc::new(0),
-            ops: vec![
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
+    let program = exit_prog(
+        16,
+        (0..2u8)
+            .map(|lane| {
+                Inst8::no_dst(Inst8Kind::StoreMem {
                     base: 0,
                     addr,
-                    lane: 0,
-                    val: Val8::reg(12),
-                }),
-                crate::ir8::Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: 0,
-                    addr,
-                    lane: 1,
-                    val: Val8::reg(13),
-                }),
-            ],
-            terminator: Terminator8::Exit { val: None },
-        }],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+                    lane,
+                    val: Val8::reg(12 + u16::from(lane)),
+                })
+            })
+            .collect(),
+    );
 
     let html = emit_program(&program).expect("emit should succeed");
     let m0_name = Emitter::cell_name(
@@ -947,63 +717,48 @@ fn emit_html_memory_store_merge_expr_flattens_slot_conditions() {
     let m0_prev = format!("var({}, 0)", Emitter::shadow_name(2, &m0_name));
     // The merge dispatches on each slot's written byte address instead of
     // multiplying out per-slot equality tests.
-    assert!(html.contains(
-        "@function --mmerge16(--lo <integer>, --hi <integer>, --prev <integer>) returns <integer>"
-    ));
-    assert!(html.contains("style(--mta0: var(--lo))"));
-    assert!(html.contains("style(--mta0b: var(--hi))"));
-    assert!(html.contains("--mta0: var(--nb, 0) var(--na, if("));
-    assert!(html.contains("--mta0b: var(--nb, 0) var(--na, if("));
-    // Page flags: one test per page when no store is active.
-    assert!(html.contains("--mwdp0: var(--nb, 0) var(--na, if(style(--mwdp_any: 0): 0; else: if("));
-    assert!(html.contains("@property --mwdp0 { syntax: \"<integer>\";"));
-    assert!(html.contains("--mwdps0: var(--nb, 0) var(--na, if(style(--mwdp0: 0): ));"));
-    assert!(html.contains("--mwdpk0: var(--nb, 0) var(--na, if(not style(--mwdp0: 0): ));"));
-    assert!(html.contains(&format!(
-        "{}: var(--mwdps0, --mmerge16(0, 1, {})) var(--mwdpk0, {});",
-        Emitter::shadow_name(0, &m0_name),
-        m0_prev,
-        m0_prev
-    )));
+    for s in [
+        "@function --mmerge16(--lo <integer>, --hi <integer>, --prev <integer>) returns <integer>",
+        "style(--mta0: var(--lo))",
+        "style(--mta0b: var(--hi))",
+        "--mta0: var(--nb, 0) var(--na, if(",
+        "--mta0b: var(--nb, 0) var(--na, if(",
+        "--mwdp0: var(--nb, 0) var(--na, if(style(--mwdp_any: 0): 0; else: if(",
+        "@property --mwdp0 { syntax: \"<integer>\";",
+        "--mwdps0: var(--nb, 0) var(--na, if(style(--mwdp0: 0): ));",
+        "--mwdpk0: var(--nb, 0) var(--na, if(not style(--mwdp0: 0): ));",
+        &format!(
+            "{}: var(--mwdps0, --mmerge16(0, 1, {})) var(--mwdpk0, {});",
+            Emitter::shadow_name(0, &m0_name),
+            m0_prev,
+            m0_prev
+        ),
+    ] {
+        assert!(html.contains(s), "missing {s}");
+    }
 }
 
 #[test]
 fn emit_html_memory_store_merge_expr_uses_byte_helpers_when_no_writes() {
-    let program = minimal_exit_program();
-    let html = emit_program(&program).expect("emit should succeed");
+    let html = emit_program(&minimal_exit_program()).expect("emit should succeed");
     assert!(html.contains("@function --mlo(--w <number>) returns <integer>"));
     assert!(html.contains("@function --mhi(--w <number>) returns <integer>"));
 }
 
 #[test]
 fn emit_html_return_falls_back_to_callstack_top_when_cs_load_pc_is_in_prior_cycle() {
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 0,
-        func_blocks: Vec::new(),
-        cycles: vec![
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(0),
-                ops: vec![crate::ir8::Inst8::no_dst(Inst8Kind::CsLoadPc { offset: 0 })],
-                terminator: Terminator8::Goto(crate::ir8::Pc::new(1)),
-            },
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(1),
-                ops: Vec::new(),
-                terminator: Terminator8::Goto(crate::ir8::Pc::new(2)),
-            },
-            crate::ir8::Cycle {
-                pc: crate::ir8::Pc::new(2),
-                ops: Vec::new(),
-                terminator: Terminator8::Return { val: None },
-            },
+    let program = prog(
+        0,
+        vec![
+            cycle(
+                0,
+                vec![Inst8::no_dst(Inst8Kind::CsLoadPc { offset: 0 })],
+                Terminator8::Goto(Pc::new(1)),
+            ),
+            cycle(1, Vec::new(), Terminator8::Goto(Pc::new(2))),
+            cycle(2, Vec::new(), Terminator8::Return { val: None }),
         ],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+    );
 
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("style(--_1pc: 2): --sel("));
@@ -1014,85 +769,72 @@ fn emit_html_return_falls_back_to_callstack_top_when_cs_load_pc_is_in_prior_cycl
 
 #[test]
 fn is_atomic_calc_term_recognizes_numerics() {
-    let f = Emitter::is_atomic_calc_term;
-    assert!(f("0"));
-    assert!(f("42"));
-    assert!(f("-1"));
-    assert!(f("+255"));
-    assert!(f("3.14"));
-    // Empty is trivially atomic — nothing to parenthesize.
-    assert!(f(""));
+    for s in ["0", "42", "-1", "+255", "3.14", ""] {
+        assert!(Emitter::is_atomic_calc_term(s));
+    }
     // A bare double hyphen isn't a number or a function call.
-    assert!(!f("--"));
+    assert!(!Emitter::is_atomic_calc_term("--"));
 }
 
 #[test]
 fn is_atomic_calc_term_recognizes_function_calls() {
-    let f = Emitter::is_atomic_calc_term;
-    assert!(f("var(--x)"));
-    assert!(f("var(--x, 0)"));
-    assert!(f("calc(1 + 2)"));
-    assert!(f("calc(calc(1 + 2) + 3)"));
-    assert!(f("mod(var(--x), 256)"));
-    assert!(f("round(down, calc(var(--x) / 256))"));
-    assert!(f("--lt(1, 2)"));
-    assert!(f("--byte_ctz(mod(var(--x), 256))"));
+    for s in [
+        "var(--x)",
+        "var(--x, 0)",
+        "calc(1 + 2)",
+        "calc(calc(1 + 2) + 3)",
+        "mod(var(--x), 256)",
+        "round(down, calc(var(--x) / 256))",
+        "--lt(1, 2)",
+        "--byte_ctz(mod(var(--x), 256))",
+    ] {
+        assert!(Emitter::is_atomic_calc_term(s));
+    }
 }
 
 #[test]
 fn is_atomic_calc_term_rejects_bare_operators() {
-    let f = Emitter::is_atomic_calc_term;
-    assert!(!f("a + b"));
-    assert!(!f("var(--x) + 1"));
-    assert!(!f("calc(1) + calc(2)"));
-    // Two atoms side by side are not one atom.
-    assert!(!f("var(--x)var(--y)"));
+    for s in [
+        "a + b",
+        "var(--x) + 1",
+        "calc(1) + calc(2)",
+        // Two atoms side by side are not one atom.
+        "var(--x)var(--y)",
+    ] {
+        assert!(!Emitter::is_atomic_calc_term(s));
+    }
 }
 
 #[test]
 fn paren_if_needed_only_wraps_when_required() {
-    let f = Emitter::paren_if_needed;
-    assert_eq!(f("var(--x)"), "var(--x)");
-    assert_eq!(f("0"), "0");
-    assert_eq!(f("calc(1 + 2)"), "calc(1 + 2)");
-    assert_eq!(f("a + b"), "(a + b)");
+    for (input, expected) in [
+        ("var(--x)", "var(--x)"),
+        ("0", "0"),
+        ("calc(1 + 2)", "calc(1 + 2)"),
+        ("a + b", "(a + b)"),
+    ] {
+        assert_eq!(Emitter::paren_if_needed(input), expected);
+    }
 }
 
 #[test]
 fn emit_html_coprocessor_division_retains_cop_a_and_cop_b_after_dce() {
-    use crate::ir8::*;
-    let cycle0 = Cycle {
-        pc: Pc::new(0),
-        ops: Vec::new(),
-        terminator: Terminator8::CallSetup {
-            callee_entry: CallTarget::Builtin(BuiltinId::DivU32),
-            cont: Pc::new(1),
-            args: vec![
-                Word::new(Val8::imm(10), Val8::imm(0), Val8::imm(0), Val8::imm(0)),
-                Word::new(Val8::imm(2), Val8::imm(0), Val8::imm(0), Val8::imm(0)),
-            ],
-            callee_arg_vregs: vec![
-                Word::new(Val8::reg(0), Val8::reg(1), Val8::reg(2), Val8::reg(3)),
-                Word::new(Val8::reg(4), Val8::reg(5), Val8::reg(6), Val8::reg(7)),
-            ],
-        },
-    };
-    let cycle1 = Cycle {
-        pc: Pc::new(1),
-        ops: Vec::new(),
-        terminator: Terminator8::Exit { val: None },
-    };
-    let program = Ir8Program {
-        entry_func: 0,
-        num_vregs: 8,
-        func_blocks: Vec::new(),
-        cycles: vec![cycle0, cycle1],
-        func_entries: Vec::new(),
-        func_num_locals: Vec::new(),
-        memory_end: 0,
-        init_bytes: Vec::new(),
-        global_init: Vec::new(),
-    };
+    let program = prog(
+        8,
+        vec![
+            cycle(
+                0,
+                Vec::new(),
+                Terminator8::CallSetup {
+                    callee_entry: CallTarget::Builtin(BuiltinId::DivU32),
+                    cont: Pc::new(1),
+                    args: vec![Word::from_u32_imm(10), Word::from_u32_imm(2)],
+                    callee_arg_vregs: vec![reg_word(0), reg_word(4)],
+                },
+            ),
+            cycle(1, Vec::new(), Terminator8::Exit { val: None }),
+        ],
+    );
     let html = emit_program_with_config(
         &program,
         EmitConfig::default()

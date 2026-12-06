@@ -284,29 +284,28 @@ mod tests {
 
     #[test]
     fn detects_slot_indicator_names() {
-        assert!(is_slot_indicator_name("crp28"));
-        assert!(is_slot_indicator_name("csi0"));
-        assert!(is_slot_indicator_name("msc12b"));
-        assert!(is_slot_indicator_name("msp0b"));
-        assert!(!is_slot_indicator_name("mso0"));
-        assert!(!is_slot_indicator_name("pcg5"));
-        assert!(!is_slot_indicator_name("crp"));
-        assert!(!is_slot_indicator_name("crpb"));
+        for n in ["crp28", "csi0", "msc12b", "msp0b"] {
+            assert!(is_slot_indicator_name(n));
+        }
+        for n in ["mso0", "pcg5", "crp", "crpb"] {
+            assert!(!is_slot_indicator_name(n));
+        }
     }
 
     #[test]
     fn parses_integer_decl() {
         let (n, v) = parse_trivial_slot_decl(" --crp28: 0;\n").unwrap();
-        assert_eq!(n, "--crp28");
-        assert_eq!(v, "0");
+        assert_eq!((n.as_str(), v.as_str()), ("--crp28", "0"));
     }
 
     #[test]
     fn parses_single_arm_int_if() {
-        let line = " --crp31: if(style(--_1pc: 5156): 1; else: 0);\n";
-        let (n, v) = parse_trivial_slot_decl(line).unwrap();
-        assert_eq!(n, "--crp31");
-        assert_eq!(v, "if(style(--_1pc: 5156): 1; else: 0)");
+        let (n, v) =
+            parse_trivial_slot_decl(" --crp31: if(style(--_1pc: 5156): 1; else: 0);\n").unwrap();
+        assert_eq!(
+            (n.as_str(), v.as_str()),
+            ("--crp31", "if(style(--_1pc: 5156): 1; else: 0)")
+        );
     }
 
     #[test]
@@ -323,10 +322,12 @@ mod tests {
 
     #[test]
     fn accepts_or_chain_arm() {
-        let line = " --crp0: if(style(--_1pc: 3030) or style(--_1pc: 4003): 2; else: 0);\n";
-        let (n, v) = parse_trivial_slot_decl(line).unwrap();
+        let (n, v) = parse_trivial_slot_decl(
+            " --crp0: if(style(--_1pc: 3030) or style(--_1pc: 4003): 2; else: 0);\n",
+        )
+        .unwrap();
         assert_eq!(n, "--crp0");
-        assert!(v.starts_with("if(") && v.ends_with(")"));
+        assert!(v.starts_with("if(") && v.ends_with(')'));
     }
 
     #[test]

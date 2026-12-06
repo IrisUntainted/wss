@@ -49,11 +49,15 @@ impl<'a> Emitter<'a> {
         }
 
         self.emit_i2char(out);
-        self.emit_cond_char(out);
+        out.push_str("@function --cond_char(--c <integer>, --v <integer>) returns <string> { result: if(style(--c: 0): \"\"; else: --i2char(var(--v))); }\n");
         self.emit_hex_digit(out);
         if self.uses_bitcount {
-            self.emit_byte_clz_lookup(out);
-            self.emit_byte_ctz_lookup(out);
+            Self::emit_byte_lookup(out, "--byte_clz", |b| {
+                if b == 0 { 8 } else { b.leading_zeros() as u8 }
+            });
+            Self::emit_byte_lookup(out, "--byte_ctz", |b| {
+                if b == 0 { 8 } else { b.trailing_zeros() as u8 }
+            });
         }
 
         // Loads read memory as of the end of the previous cycle: the store
@@ -135,21 +139,21 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_cond_char(&self, out: &mut String) {
-        out.push_str(
-            "@function --cond_char(--c <integer>, --v <integer>) returns <string> { result: if(style(--c: 0): \"\"; else: --i2char(var(--v))); }\n",
-        );
+    fn emit_byte_lookup(out: &mut String, name: &str, f: impl Fn(u8) -> u8) {
+        let reads = (0u16..=255u16)
+            .map(|v| (v as usize, f(v as u8).to_string()))
+            .collect::<Vec<_>>();
+        Self::emit_chunked_read_function(out, name, &reads);
     }
 
     fn emit_i2char(&self, out: &mut String) {
         out.push_str("@function --i2char(--i <integer>) returns <string> { result: if(");
         out.push_str("style(--i: -1): \"\"; style(--i: 8): \"\"; style(--i: 9): \"    \"; style(--i: 10): \"\\a \"; ");
         for code in 32u8..=126u8 {
-            let ch = code as char;
-            let lit = match ch {
+            let lit = match code as char {
                 '"' => "\\\"".to_string(),
                 '\\' => "\\\\".to_string(),
-                _ => ch.to_string(),
+                ch => ch.to_string(),
             };
             let _ = write!(out, "style(--i: {}): \"{}\"; ", code, lit);
         }
@@ -162,28 +166,6 @@ impl<'a> Emitter<'a> {
             let _ = write!(out, "style(--i: {}): \"{:x}\"; ", v, v);
         }
         out.push_str("else: \"0\"); }\n");
-    }
-
-    fn emit_byte_lookup(out: &mut String, name: &str, f: impl Fn(u8) -> u8) {
-        let reads = (0u16..=255u16)
-            .map(|v| {
-                let byte = v as u8;
-                (v as usize, f(byte).to_string())
-            })
-            .collect::<Vec<_>>();
-        Self::emit_chunked_read_function(out, name, &reads);
-    }
-
-    fn emit_byte_clz_lookup(&self, out: &mut String) {
-        Self::emit_byte_lookup(out, "--byte_clz", |b| {
-            if b == 0 { 8 } else { b.leading_zeros() as u8 }
-        });
-    }
-
-    fn emit_byte_ctz_lookup(&self, out: &mut String) {
-        Self::emit_byte_lookup(out, "--byte_ctz", |b| {
-            if b == 0 { 8 } else { b.trailing_zeros() as u8 }
-        });
     }
 
     pub(super) fn shadow_name(stage: u8, base: &str) -> String {
@@ -371,52 +353,63 @@ impl<'a> Emitter<'a> {
         format!("hsl(0 0% calc({} * 100% / 255))", byte)
     }
 
-    pub(super) fn emit_memory_visualizer(&self, out: &mut String) {
-        let mem_cols = VIS_COLS;
-        let mem_rows = (self.memory_end as usize).div_ceil(mem_cols).max(1);
+    fn emit_visualizer(
+        &self,
+        out: &mut String,
+        cls: &str,
+        (after_var, before_var): (&str, &str),
+        bytes: usize,
+        entries: &[String],
+        hl_entries: &[String],
+    ) {
+        let rows = bytes.div_ceil(VIS_COLS).max(1);
         let _ = writeln!(
             out,
-            ".memvis {{ width: {}px; height: {}px; }}",
-            mem_cols * 8,
-            mem_rows * 8
+            "{cls} {{ width: {}px; height: {}px; }}",
+            VIS_COLS * 8,
+            rows * 8
         );
-        out.push_str(".memvis::before { content: \"\"; position: absolute; left: -8px; top: -8px; width: 8px; height: 8px; background: transparent; pointer-events: none; z-index: 2; }\n");
-        out.push_str(".memvis::after { z-index: 1; }\n");
+        let _ = writeln!(
+            out,
+            "{cls}::before {{ content: \"\"; position: absolute; left: -8px; top: -8px; width: 8px; height: 8px; background: transparent; pointer-events: none; z-index: 2; }}"
+        );
+        let _ = writeln!(out, "{cls}::after {{ z-index: 1; }}");
+        self.with_vis_gate(out, |out| {
+            Self::emit_chunked_shadow(out, cls, "::after", after_var, entries);
+            Self::emit_chunked_shadow(out, cls, "::before", before_var, hl_entries);
+        });
+    }
+
+    pub(super) fn emit_memory_visualizer(&self, out: &mut String) {
         // Memory never changes without stores: literal pixels, not a
         // `calc()` evaluated on every recalc.
-        let mem_entries = Self::vis_cell_entries(self.memory_end as usize, &self.mem_names, |i| {
+        let bytes = self.memory_end as usize;
+        let entries = Self::vis_cell_entries(bytes, &self.mem_names, |i| {
             (self.max_mem_store_slots == 0).then(|| (self.mem_init[i / 2] >> (8 * (i % 2))) & 0xff)
         });
-        self.with_vis_gate(out, |out| {
-            Self::emit_chunked_shadow(out, ".memvis", "::after", "mv", &mem_entries);
-
-            let mut hl_entries = Vec::with_capacity(
-                self.max_mem_read_slots
-                    .saturating_add(self.max_mem_store_slots * 2),
-            );
-            hl_entries.extend((0..self.max_mem_read_slots).map(|s| {
+        let mut hl = Vec::with_capacity(
+            self.max_mem_read_slots
+                .saturating_add(self.max_mem_store_slots * 2),
+        );
+        hl.extend((0..self.max_mem_read_slots).map(|s| {
+            Self::vis_slot_shadow_entry(
+                &format!("var(--mri{s})"),
+                VIS_COLS,
+                "48, 170, 84",
+                &format!("calc(0.72 * var(--mro{s}))"),
+            )
+        }));
+        hl.extend((0..self.max_mem_store_slots).flat_map(|s| {
+            ["", "b"].into_iter().map(move |suffix| {
                 Self::vis_slot_shadow_entry(
-                    &format!("var(--mri{})", s),
-                    mem_cols,
-                    "48, 170, 84",
-                    &format!("calc(0.72 * var(--mro{}))", s),
+                    &format!("calc((var(--msc{s}{suffix}) * 2) + var(--msp{s}{suffix}))"),
+                    VIS_COLS,
+                    "38, 112, 255",
+                    &format!("calc(0.88 * var(--mso{s}{suffix}))"),
                 )
-            }));
-            hl_entries.extend((0..self.max_mem_store_slots).flat_map(|s| {
-                ["", "b"].into_iter().map(move |suffix| {
-                    Self::vis_slot_shadow_entry(
-                        &format!(
-                            "calc((var(--msc{}{}) * 2) + var(--msp{}{}))",
-                            s, suffix, s, suffix
-                        ),
-                        mem_cols,
-                        "38, 112, 255",
-                        &format!("calc(0.88 * var(--mso{}{}))", s, suffix),
-                    )
-                })
-            }));
-            Self::emit_chunked_shadow(out, ".memvis", "::before", "mvh", &hl_entries);
-        });
+            })
+        }));
+        self.emit_visualizer(out, ".memvis", ("mv", "mvh"), bytes, &entries, &hl);
     }
 
     /// One gray pixel per byte of the two-byte `names` cells, read from the
@@ -460,47 +453,32 @@ impl<'a> Emitter<'a> {
     }
 
     pub(super) fn emit_callstack_visualizer(&self, out: &mut String) {
-        let cs_cols = VIS_COLS;
-        let cs_bytes = self.cs_names.len() * 2;
-        let cs_rows = cs_bytes.div_ceil(cs_cols).max(1);
-        let _ = writeln!(
-            out,
-            ".csvis {{ width: {}px; height: {}px; }}",
-            cs_cols * 8,
-            cs_rows * 8
-        );
-        out.push_str(".csvis::before { content: \"\"; position: absolute; left: -8px; top: -8px; width: 8px; height: 8px; background: transparent; pointer-events: none; z-index: 2; }\n");
-        out.push_str(".csvis::after { z-index: 1; }\n");
-
         // Never written without stores: every cell stays 0.
-        let cs_entries = Self::vis_cell_entries(cs_bytes, &self.cs_names, |_| {
+        let bytes = self.cs_names.len() * 2;
+        let entries = Self::vis_cell_entries(bytes, &self.cs_names, |_| {
             (self.max_cs_store_slots == 0).then_some(0)
         });
-        self.with_vis_gate(out, |out| {
-            Self::emit_chunked_shadow(out, ".csvis", "::after", "csv", &cs_entries);
-
-            let mut hl_entries = Vec::with_capacity(
-                self.max_cs_read_slots
-                    .saturating_add(self.max_cs_store_slots),
-            );
-            hl_entries.extend((0..self.max_cs_read_slots).map(|s| {
-                Self::vis_slot_shadow_entry(
-                    &format!("calc((var(--cri{}) * 2) + --eq1(var(--crp{})))", s, s),
-                    cs_cols,
-                    "48, 170, 84",
-                    &format!("calc(0.72 * var(--cro{}))", s),
-                )
-            }));
-            hl_entries.extend((0..self.max_cs_store_slots).map(|s| {
-                Self::vis_slot_shadow_entry(
-                    &format!("calc((var(--csi{}) * 2) + --eq1(var(--csp{})))", s, s),
-                    cs_cols,
-                    "38, 112, 255",
-                    &format!("calc(0.88 * var(--cso{}))", s),
-                )
-            }));
-            Self::emit_chunked_shadow(out, ".csvis", "::before", "csh", &hl_entries);
-        });
+        let mut hl = Vec::with_capacity(
+            self.max_cs_read_slots
+                .saturating_add(self.max_cs_store_slots),
+        );
+        hl.extend((0..self.max_cs_read_slots).map(|s| {
+            Self::vis_slot_shadow_entry(
+                &format!("calc((var(--cri{s}) * 2) + --eq1(var(--crp{s})))"),
+                VIS_COLS,
+                "48, 170, 84",
+                &format!("calc(0.72 * var(--cro{s}))"),
+            )
+        }));
+        hl.extend((0..self.max_cs_store_slots).map(|s| {
+            Self::vis_slot_shadow_entry(
+                &format!("calc((var(--csi{s}) * 2) + --eq1(var(--csp{s})))"),
+                VIS_COLS,
+                "38, 112, 255",
+                &format!("calc(0.88 * var(--cso{s}))"),
+            )
+        }));
+        self.emit_visualizer(out, ".csvis", ("csv", "csh"), bytes, &entries, &hl);
     }
 
     pub(super) fn pair_mem_stores(stores: Vec<MemStoreByte>) -> Vec<MemStorePair> {
@@ -1019,6 +997,35 @@ impl<'a> Emitter<'a> {
         Some(p + 1)
     }
 
+    pub(super) fn split_top_level_arms(arms: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let bytes = arms.as_bytes();
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b';' if depth == 0 => {
+                    let arm = arms[start..i].trim();
+                    if !arm.is_empty() {
+                        out.push(arm);
+                    }
+                    i += 1;
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    start = i;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
     pub(super) fn if_or_fallback_decl(name: &str, arms: &str, fallback: &str) -> String {
         let pruned = Self::prune_redundant_arms(arms, fallback);
         let merged = Self::merge_arms_by_value(&pruned);
@@ -1033,56 +1040,31 @@ impl<'a> Emitter<'a> {
         if arms.is_empty() {
             return String::new();
         }
-        let mut parsed: Vec<(String, String)> = Vec::new();
-        let bytes = arms.as_bytes();
-        let mut start = 0usize;
-        let mut depth = 0i32;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b';' if depth == 0 => {
-                    let arm = arms[start..i].trim();
-                    if let Some(idx) = arm.rfind("): ") {
-                        let cond = arm[..=idx].trim().to_string();
-                        let value = arm[idx + 3..].trim().to_string();
-                        parsed.push((cond, value));
-                    } else if !arm.is_empty() {
-                        // Unrecognized shape; bail out and keep arms verbatim.
-                        return arms.to_string();
-                    }
-                    i += 1;
-                    while i < bytes.len() && bytes[i] == b' ' {
-                        i += 1;
-                    }
-                    start = i;
-                    continue;
-                }
-                _ => {}
-            }
-            i += 1;
+        let mut parsed: Vec<(&str, &str)> = Vec::new();
+        for arm in Self::split_top_level_arms(arms) {
+            let Some(idx) = arm.rfind("): ") else {
+                // Unrecognized shape; bail out and keep arms verbatim.
+                return arms.to_string();
+            };
+            parsed.push((arm[..=idx].trim(), arm[idx + 3..].trim()));
         }
         if parsed.is_empty() {
             return String::new();
         }
-        let mut order: Vec<String> = Vec::new();
-        let mut groups: std::collections::HashMap<String, Vec<String>> =
+        let mut order: Vec<&str> = Vec::new();
+        let mut groups: std::collections::HashMap<&str, Vec<&str>> =
             std::collections::HashMap::new();
         for (cond, value) in parsed {
-            if !groups.contains_key(&value) {
-                order.push(value.clone());
+            if !groups.contains_key(value) {
+                order.push(value);
             }
             groups.entry(value).or_default().push(cond);
         }
         let mut out = String::new();
         for value in order {
-            let conds = groups
-                .get(&value)
-                .expect("value was inserted via order push");
-            out.push_str(&conds.join(" or "));
+            out.push_str(&groups[value].join(" or "));
             out.push_str(": ");
-            out.push_str(&value);
+            out.push_str(value);
             out.push_str("; ");
         }
         out
@@ -1090,47 +1072,17 @@ impl<'a> Emitter<'a> {
 
     fn prune_redundant_arms(arms: &str, fallback: &str) -> String {
         let fb = fallback.trim();
-        let mut kept: Vec<&str> = Vec::new();
-        let bytes = arms.as_bytes();
-        let mut start = 0usize;
-        let mut depth = 0i32;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b';' if depth == 0 => {
-                    let arm = arms[start..i].trim();
-                    if !arm.is_empty() {
-                        if let Some(idx) = arm.rfind("): ") {
-                            let value = arm[idx + 3..].trim();
-                            if value != fb {
-                                kept.push(arm);
-                            }
-                        } else {
-                            kept.push(arm);
-                        }
-                    }
-                    i += 1;
-                    while i < bytes.len() && bytes[i] == b' ' {
-                        i += 1;
-                    }
-                    start = i;
-                    continue;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
+        let kept: Vec<&str> = Self::split_top_level_arms(arms)
+            .into_iter()
+            .filter(|arm| {
+                arm.rfind("): ")
+                    .is_none_or(|idx| arm[idx + 3..].trim() != fb)
+            })
+            .collect();
         if kept.is_empty() {
             String::new()
         } else {
-            let mut out = String::new();
-            for arm in kept {
-                out.push_str(arm);
-                out.push_str("; ");
-            }
-            out
+            format!("{}; ", kept.join("; "))
         }
     }
 
@@ -1181,139 +1133,72 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    pub(super) fn emit_keyframes(&self, out: &mut String) {
-        let _ = writeln!(out, "@keyframes store {{");
-        let _ = writeln!(out, "  0%, 100% {{");
-        let _ = writeln!(out, "    --_2pc: var(--_0pc);");
+    fn emit_keyframe(&self, out: &mut String, kf: &str, dst: u8, src: &str, is_execute: bool) {
+        let _ = writeln!(out, "@keyframes {kf} {{\n  0%, 100% {{");
+        let _ = writeln!(out, "    --_{dst}pc: var(--{src}pc);");
         Self::emit_chunked_prefixed(
             out,
             8,
             "   ",
-            (0..self.program.num_vregs).map(|r| format!(" --_2r{}: var(--_0r{});", r, r)),
+            (0..self.program.num_vregs).map(|r| format!(" --_{dst}r{r}: var(--{src}r{r});")),
         );
         for g in 0..self.program.global_init.len() as u32 {
             // TODO(i64): staged global snapshots are currently fixed to 4 byte lanes.
-            let store_g_line = (0..4u8)
-                .map(|lane| {
-                    format!(
-                        "    {}: var({});",
-                        Self::staged_global_lane_name(2, g, lane),
-                        Self::staged_global_lane_name(0, g, lane),
-                    )
-                })
+            let line = (0..4u8)
+                .map(|l| format!("    --_{dst}g{g}_{l}: var(--{src}g{g}_{l});"))
                 .collect::<String>();
-            let _ = writeln!(out, "{}", store_g_line);
-        }
-        Self::emit_chunked_prefixed(
-            out,
-            8,
-            "   ",
-            self.mem_names.iter().map(|name| {
-                format!(
-                    " {}: var({});",
-                    Self::shadow_name(2, name),
-                    Self::shadow_name(0, name),
-                )
-            }),
-        );
-        if self.uses_callstack() {
-            let _ = writeln!(out, "    --_2cs_sp: var(--_0cs_sp);");
-            Self::emit_chunked_prefixed(
-                out,
-                8,
-                "   ",
-                self.cs_names.iter().map(|name| {
-                    format!(
-                        " {}: var({});",
-                        Self::shadow_name(2, name),
-                        Self::shadow_name(0, name)
-                    )
-                }),
-            );
-        }
-        if self.uses_exceptions {
-            let _ = writeln!(out, "    --_2exc_flag: var(--_0exc_flag);");
-            for lane in 0..4u8 {
-                let _ = writeln!(out, "    --_2exc_tag_{}: var(--_0exc_tag_{});", lane, lane);
-            }
-        }
-        if self.uses_exc_payload {
-            for lane in 0..4u8 {
-                let _ = writeln!(
-                    out,
-                    "    --_2exc_payload_{}: var(--_0exc_payload_{});",
-                    lane, lane
-                );
-            }
-        }
-        let _ = writeln!(out, "    --_2fb: var(--_0fb);");
-        let _ = writeln!(out, "    --_2ra: var(--_0ra);");
-        let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "}}");
-
-        let _ = writeln!(out, "@keyframes execute {{");
-        let _ = writeln!(out, "  0%, 100% {{");
-        let _ = writeln!(out, "    --_0pc: var(--pc);");
-        Self::emit_chunked_prefixed(
-            out,
-            8,
-            "   ",
-            (0..self.program.num_vregs).map(|r| format!(" --_0r{}: var(--r{});", r, r)),
-        );
-        for g in 0..self.program.global_init.len() as u32 {
-            // TODO(i64): staged global snapshots are currently fixed to 4 byte lanes.
-            let exec_g_line = (0..4u8)
-                .map(|lane| {
-                    format!(
-                        "    {}: var({});",
-                        Self::staged_global_lane_name(0, g, lane),
-                        Self::global_lane_name(g, lane)
-                    )
-                })
-                .collect::<String>();
-            let _ = writeln!(out, "{}", exec_g_line);
+            let _ = writeln!(out, "{line}");
         }
         Self::emit_chunked_prefixed(
             out,
             8,
             "   ",
             self.mem_names.iter().enumerate().map(|(i, name)| {
-                format!(
-                    " {}: {};",
-                    Self::shadow_name(0, name),
+                let rhs = if is_execute {
                     self.mem_cell_expr(i)
-                )
+                } else {
+                    format!("var({})", Self::shadow_name(0, name))
+                };
+                format!(" {}: {};", Self::shadow_name(dst, name), rhs)
             }),
         );
         if self.uses_callstack() {
-            let _ = writeln!(out, "    --_0cs_sp: var(--cs_sp);");
+            let _ = writeln!(out, "    --_{dst}cs_sp: var(--{src}cs_sp);");
             Self::emit_chunked_prefixed(
                 out,
                 8,
                 "   ",
                 self.cs_names.iter().enumerate().map(|(i, name)| {
-                    format!(" {}: {};", Self::shadow_name(0, name), self.cs_cell_expr(i))
+                    let rhs = if is_execute {
+                        self.cs_cell_expr(i)
+                    } else {
+                        format!("var({})", Self::shadow_name(0, name))
+                    };
+                    format!(" {}: {};", Self::shadow_name(dst, name), rhs)
                 }),
             );
         }
         if self.uses_exceptions {
-            let _ = writeln!(out, "    --_0exc_flag: var(--exc_flag);");
-            for lane in 0..4u8 {
-                let _ = writeln!(out, "    --_0exc_tag_{}: var(--exc_tag_{});", lane, lane);
+            let _ = writeln!(out, "    --_{dst}exc_flag: var(--{src}exc_flag);");
+            for l in 0..4u8 {
+                let _ = writeln!(out, "    --_{dst}exc_tag_{l}: var(--{src}exc_tag_{l});");
             }
         }
         if self.uses_exc_payload {
-            for lane in 0..4u8 {
+            for l in 0..4u8 {
                 let _ = writeln!(
                     out,
-                    "    --_0exc_payload_{}: var(--exc_payload_{});",
-                    lane, lane
+                    "    --_{dst}exc_payload_{l}: var(--{src}exc_payload_{l});"
                 );
             }
         }
-        let _ = writeln!(out, "    --_0fb: var(--fb);");
-        let _ = writeln!(out, "    --_0ra: var(--ra);");
-        let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "    --_{dst}fb: var(--{src}fb);");
+        let _ = writeln!(out, "    --_{dst}ra: var(--{src}ra);");
+        let _ = writeln!(out, "  }}\n}}");
+    }
+
+    pub(super) fn emit_keyframes(&self, out: &mut String) {
+        self.emit_keyframe(out, "store", 2, "_0", false);
+        self.emit_keyframe(out, "execute", 0, "", true);
     }
 }

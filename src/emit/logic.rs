@@ -12,7 +12,168 @@ pub(super) enum BitwiseOp {
     Xor,
 }
 
+struct MemSlotArms {
+    cell: Vec<String>,
+    par: Vec<String>,
+    val: Vec<String>,
+    ok: Vec<String>,
+    addr: Vec<String>,
+}
+
+impl MemSlotArms {
+    fn new(n: usize) -> Self {
+        Self {
+            cell: vec![String::new(); n],
+            par: vec![String::new(); n],
+            val: vec![String::new(); n],
+            ok: vec![String::new(); n],
+            addr: vec![String::new(); n],
+        }
+    }
+}
+
 impl<'a> Emitter<'a> {
+    fn push_arm(buf: &mut String, pc: u16, val: impl std::fmt::Display) {
+        let _ = write!(buf, "style(--_1pc: {pc}): {val}; ");
+    }
+
+    fn eval_pure_op(
+        kind: &Inst8Kind,
+        now: &HashMap<u16, String>,
+        bools: &std::collections::HashSet<u16>,
+    ) -> Option<(String, bool)> {
+        let e = match kind {
+            Inst8Kind::Copy(s) => {
+                return Some((Self::val_expr(now, *s), Self::val_is_bool(bools, *s)));
+            }
+            Inst8Kind::Mul32Byte { lhs, rhs, lane } => {
+                Self::mul32_byte_expr(now, *lhs, *rhs, *lane)
+            }
+            Inst8Kind::DivRem32ConstByte {
+                lhs,
+                denom,
+                signed,
+                rem,
+                lane,
+            } => Self::divrem32_const_byte_expr(now, *lhs, *denom, *signed, *rem, *lane),
+            Inst8Kind::DivRem32Byte {
+                lhs,
+                rhs,
+                signed,
+                rem,
+                lane,
+            } => Self::divrem32_byte_expr(now, *lhs, *rhs, *signed, *rem, *lane),
+            Inst8Kind::Add32Byte { lhs, rhs, lane } => {
+                Self::add32_byte_expr(now, *lhs, *rhs, *lane)
+            }
+            Inst8Kind::Sub32Byte { lhs, rhs, lane } => {
+                Self::sub32_byte_expr(now, *lhs, *rhs, *lane)
+            }
+            Inst8Kind::Cmp32 {
+                op,
+                lhs,
+                rhs,
+                signed,
+            } => return Some((Self::cmp32_expr(now, *op, *lhs, *rhs, *signed), true)),
+            Inst8Kind::Sub32Borrow { lhs, rhs } => {
+                return Some((Self::sub32_borrow_expr(now, *lhs, *rhs), true));
+            }
+            Inst8Kind::Sub(l, r) => {
+                let (lhs, rhs) = (Self::val_expr(now, *l), Self::val_expr(now, *r));
+                if let (Ok(ln), Ok(rn)) = (lhs.parse::<i64>(), rhs.parse::<i64>()) {
+                    (ln - rn).rem_euclid(256).to_string()
+                } else {
+                    let (lp, rp) = (Self::paren_if_needed(&lhs), Self::paren_if_needed(&rhs));
+                    Self::fold_mod(&format!("calc({lp} - {rp} + 256)"), 256)
+                }
+            }
+            Inst8Kind::MulLo(l, r) => Self::fold_mod(
+                &Self::fold_mul(&Self::val_expr(now, *l), &Self::val_expr(now, *r)),
+                256,
+            ),
+            Inst8Kind::MulHi(l, r) => {
+                let lhs = Self::paren_if_needed(&Self::val_expr(now, *l));
+                let rhs = Self::paren_if_needed(&Self::val_expr(now, *r));
+                // Two byte operands give a product <= 65025, so
+                // round-down by 256 already lies in 0..=254 and
+                // the outer `mod(_, 256)` is redundant.
+                format!("round(down, calc({lhs} * {rhs} / 256))")
+            }
+            Inst8Kind::And8(l, r) | Inst8Kind::Or8(l, r) | Inst8Kind::Xor8(l, r) => {
+                let op = match kind {
+                    Inst8Kind::And8(..) => BitwiseOp::And,
+                    Inst8Kind::Or8(..) => BitwiseOp::Or,
+                    _ => BitwiseOp::Xor,
+                };
+                Self::bitwise_expr(op, &Self::val_expr(now, *l), &Self::val_expr(now, *r))
+            }
+            Inst8Kind::Eq(l, r) => {
+                return Some((
+                    Self::eq_expr(&Self::val_expr(now, *l), &Self::val_expr(now, *r)),
+                    true,
+                ));
+            }
+            Inst8Kind::Ne(l, r) => {
+                return Some((
+                    Self::ne_expr(&Self::val_expr(now, *l), &Self::val_expr(now, *r)),
+                    true,
+                ));
+            }
+            Inst8Kind::LtU(l, r) => {
+                return Some((
+                    Self::lt_expr(&Self::val_expr(now, *l), &Self::val_expr(now, *r)),
+                    true,
+                ));
+            }
+            Inst8Kind::GeU(l, r) => {
+                return Some((
+                    format!(
+                        "--ge({}, {})",
+                        Self::val_expr(now, *l),
+                        Self::val_expr(now, *r)
+                    ),
+                    true,
+                ));
+            }
+            Inst8Kind::BoolAnd(b) | Inst8Kind::BoolOr(b) => {
+                return Some((
+                    Self::bool_nary_expr(now, b, matches!(kind, Inst8Kind::BoolAnd(_))),
+                    true,
+                ));
+            }
+            Inst8Kind::BoolNot(s) => {
+                let inner = Self::val_expr(now, *s);
+                let body = if Self::val_is_bool(bools, *s) {
+                    inner
+                } else {
+                    format!("min(1, {inner})")
+                };
+                return Some((format!("calc(1 - {body})"), true));
+            }
+            Inst8Kind::Sel(c, l, r) => Self::sel_expr(
+                &Self::val_expr(now, *c),
+                &Self::val_expr(now, *l),
+                &Self::val_expr(now, *r),
+            ),
+            Inst8Kind::GlobalGetByte { global_idx, lane } => format!(
+                "var({})",
+                Self::staged_global_lane_name(1, *global_idx, *lane)
+            ),
+            Inst8Kind::Getchar { blocking: false } => Self::sel_expr(KB_READY, KB_BYTE, "255"),
+            Inst8Kind::RandomByte { lane } => {
+                let (a, b, c) = (lane, (lane + 1) & 3, (lane + 2) & 3);
+                format!(
+                    "mod(calc(var(--rng{a}, 0) * var(--rng{b}, 0) + var(--rng{c}, 0) + 1), 256)"
+                )
+            }
+            Inst8Kind::ExcFlagGet => "var(--_1exc_flag)".to_string(),
+            Inst8Kind::ExcTagGet { lane } => format!("var(--_1exc_tag_{lane})"),
+            Inst8Kind::ExcPayloadGet { lane } => format!("var(--_1exc_payload_{lane})"),
+            _ => return None,
+        };
+        Some((e, false))
+    }
+
     pub(super) fn emit_logic(&self, out: &mut String) {
         let nr = self.program.num_vregs as usize;
         let mut r_arms = vec![String::new(); nr];
@@ -22,24 +183,17 @@ impl<'a> Emitter<'a> {
         let mut fb_arms = String::new();
         let mut ra_arms = String::new();
         let mut cop_op_arms = String::new();
-        let mut cop_a_arms = vec![String::new(); 4];
-        let mut cop_b_arms = vec![String::new(); 4];
+        let mut cop_a_arms: [String; 4] = Default::default();
+        let mut cop_b_arms: [String; 4] = Default::default();
         let mut cs_sp_arms = String::new();
         let mut exc_flag_arms = String::new();
         let mut exc_tag_arms: [String; 4] = Default::default();
         let mut exc_payload_arms: [String; 4] = Default::default();
 
-        let mut ms_cell_arms = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_par_arms = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_val_arms = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_ok_arms = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_cell_arms_b = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_par_arms_b = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_val_arms_b = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_ok_arms_b = vec![String::new(); self.max_mem_store_slots];
-        // Per memory store slot, the written byte address (or -1).
-        let mut ms_addr_arms = vec![String::new(); self.max_mem_store_slots];
-        let mut ms_addr_arms_b = vec![String::new(); self.max_mem_store_slots];
+        let mut ms_arms = [
+            MemSlotArms::new(self.max_mem_store_slots),
+            MemSlotArms::new(self.max_mem_store_slots),
+        ];
         // Per callstack store slot, the cell whose low / high
         // byte it writes (or -1) and the byte values written there.
         let mut csw_lo_arms = vec![String::new(); self.max_cs_store_slots];
@@ -69,14 +223,12 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let mut reg_now = HashMap::new();
-            let mut bool_regs: std::collections::HashSet<u16> = global_bool_regs.clone();
+            let mut bool_regs = global_bool_regs.clone();
             let mut addr_counts: HashMap<crate::ir8::Addr, usize> = HashMap::new();
             for op in &cycle.ops {
-                match op.kind {
-                    Inst8Kind::LoadMem { addr, .. } | Inst8Kind::StoreMem { addr, .. } => {
-                        *addr_counts.entry(addr).or_insert(0) += 1;
-                    }
-                    _ => {}
+                if let Inst8Kind::LoadMem { addr, .. } | Inst8Kind::StoreMem { addr, .. } = op.kind
+                {
+                    *addr_counts.entry(addr).or_insert(0) += 1;
                 }
             }
             let mut addr_slot: HashMap<crate::ir8::Addr, usize> = HashMap::new();
@@ -99,262 +251,18 @@ impl<'a> Emitter<'a> {
             let mut getchar_ready = String::from("0");
 
             for op in &cycle.ops {
+                if let Some(dst) = op.dst
+                    && let Some((expr, is_bool)) =
+                        Self::eval_pure_op(&op.kind, &reg_now, &bool_regs)
+                {
+                    let d = dst.expect_vreg();
+                    reg_now.insert(d, expr);
+                    if is_bool {
+                        bool_regs.insert(d);
+                    }
+                    continue;
+                }
                 match &op.kind {
-                    Inst8Kind::Copy(s) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(dst.expect_vreg(), Self::val_expr(&reg_now, *s));
-                            if Self::val_is_bool(&bool_regs, *s) {
-                                bool_regs.insert(dst.expect_vreg());
-                            }
-                        }
-                    }
-                    Inst8Kind::Mul32Byte { lhs, rhs, lane } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::mul32_byte_expr(&reg_now, *lhs, *rhs, *lane),
-                            );
-                        }
-                    }
-                    Inst8Kind::DivRem32ConstByte {
-                        lhs,
-                        denom,
-                        signed,
-                        rem,
-                        lane,
-                    } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::divrem32_const_byte_expr(
-                                    &reg_now, *lhs, *denom, *signed, *rem, *lane,
-                                ),
-                            );
-                        }
-                    }
-                    Inst8Kind::DivRem32Byte {
-                        lhs,
-                        rhs,
-                        signed,
-                        rem,
-                        lane,
-                    } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::divrem32_byte_expr(
-                                    &reg_now, *lhs, *rhs, *signed, *rem, *lane,
-                                ),
-                            );
-                        }
-                    }
-                    Inst8Kind::Add32Byte { lhs, rhs, lane } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::add32_byte_expr(&reg_now, *lhs, *rhs, *lane),
-                            );
-                        }
-                    }
-                    Inst8Kind::Sub32Byte { lhs, rhs, lane } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::sub32_byte_expr(&reg_now, *lhs, *rhs, *lane),
-                            );
-                        }
-                    }
-                    Inst8Kind::Cmp32 {
-                        op: cmp,
-                        lhs,
-                        rhs,
-                        signed,
-                    } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::cmp32_expr(&reg_now, *cmp, *lhs, *rhs, *signed),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::Sub32Borrow { lhs, rhs } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::sub32_borrow_expr(&reg_now, *lhs, *rhs),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::Sub(l, r) => {
-                        if let Some(dst) = op.dst {
-                            let lhs = Self::val_expr(&reg_now, *l);
-                            let rhs = Self::val_expr(&reg_now, *r);
-                            // lhs - rhs + 256 with literal folding.
-                            let e = if let (Ok(ln), Ok(rn)) =
-                                (lhs.parse::<i64>(), rhs.parse::<i64>())
-                            {
-                                (ln - rn).rem_euclid(256).to_string()
-                            } else {
-                                let lp = Self::paren_if_needed(&lhs);
-                                let rp = Self::paren_if_needed(&rhs);
-                                let total = format!("calc({lp} - {rp} + 256)");
-                                Self::fold_mod(&total, 256)
-                            };
-                            reg_now.insert(dst.expect_vreg(), e);
-                        }
-                    }
-                    Inst8Kind::MulLo(l, r) => {
-                        if let Some(dst) = op.dst {
-                            let lhs = Self::val_expr(&reg_now, *l);
-                            let rhs = Self::val_expr(&reg_now, *r);
-                            let e = Self::fold_mod(&Self::fold_mul(&lhs, &rhs), 256);
-                            reg_now.insert(dst.expect_vreg(), e);
-                        }
-                    }
-                    Inst8Kind::MulHi(l, r) => {
-                        if let Some(dst) = op.dst {
-                            let lhs = Self::paren_if_needed(&Self::val_expr(&reg_now, *l));
-                            let rhs = Self::paren_if_needed(&Self::val_expr(&reg_now, *r));
-                            // Two byte operands give a product <= 65025, so
-                            // round-down by 256 already lies in 0..=254 and
-                            // the outer `mod(_, 256)` is redundant.
-                            let e = format!("round(down, calc({lhs} * {rhs} / 256))");
-                            reg_now.insert(dst.expect_vreg(), e);
-                        }
-                    }
-                    Inst8Kind::And8(l, r) => {
-                        if let Some(dst) = op.dst {
-                            let e = Self::bitwise_expr(
-                                BitwiseOp::And,
-                                &Self::val_expr(&reg_now, *l),
-                                &Self::val_expr(&reg_now, *r),
-                            );
-                            reg_now.insert(dst.expect_vreg(), e);
-                        }
-                    }
-                    Inst8Kind::Or8(l, r) => {
-                        if let Some(dst) = op.dst {
-                            let e = Self::bitwise_expr(
-                                BitwiseOp::Or,
-                                &Self::val_expr(&reg_now, *l),
-                                &Self::val_expr(&reg_now, *r),
-                            );
-                            reg_now.insert(dst.expect_vreg(), e);
-                        }
-                    }
-                    Inst8Kind::Xor8(l, r) => {
-                        if let Some(dst) = op.dst {
-                            let e = Self::bitwise_expr(
-                                BitwiseOp::Xor,
-                                &Self::val_expr(&reg_now, *l),
-                                &Self::val_expr(&reg_now, *r),
-                            );
-                            reg_now.insert(dst.expect_vreg(), e);
-                        }
-                    }
-                    Inst8Kind::Eq(l, r) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::eq_expr(
-                                    &Self::val_expr(&reg_now, *l),
-                                    &Self::val_expr(&reg_now, *r),
-                                ),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::Ne(l, r) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::ne_expr(
-                                    &Self::val_expr(&reg_now, *l),
-                                    &Self::val_expr(&reg_now, *r),
-                                ),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::LtU(l, r) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::lt_expr(
-                                    &Self::val_expr(&reg_now, *l),
-                                    &Self::val_expr(&reg_now, *r),
-                                ),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::GeU(l, r) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                format!(
-                                    "--ge({}, {})",
-                                    Self::val_expr(&reg_now, *l),
-                                    Self::val_expr(&reg_now, *r)
-                                ),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::BoolAnd(bool_op) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::bool_nary_expr(&reg_now, bool_op, true),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::BoolOr(bool_op) => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::bool_nary_expr(&reg_now, bool_op, false),
-                            );
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::BoolNot(s) => {
-                        if let Some(dst) = op.dst {
-                            let inner = Self::val_expr(&reg_now, *s);
-                            let body = if Self::val_is_bool(&bool_regs, *s) {
-                                inner
-                            } else {
-                                format!("min(1, {})", inner)
-                            };
-                            reg_now.insert(dst.expect_vreg(), format!("calc(1 - {})", body));
-                            bool_regs.insert(dst.expect_vreg());
-                        }
-                    }
-                    Inst8Kind::Sel(c, l, r) => {
-                        if let Some(dst) = op.dst {
-                            let c_expr = Self::val_expr(&reg_now, *c);
-                            let t_expr = Self::val_expr(&reg_now, *l);
-                            let f_expr = Self::val_expr(&reg_now, *r);
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::sel_expr(&c_expr, &t_expr, &f_expr),
-                            );
-                        }
-                    }
-                    Inst8Kind::GlobalGetByte { global_idx, lane } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                format!(
-                                    "var({})",
-                                    Self::staged_global_lane_name(1, *global_idx, *lane)
-                                ),
-                            );
-                        }
-                    }
                     Inst8Kind::GlobalSetByte {
                         global_idx,
                         lane,
@@ -400,7 +308,7 @@ impl<'a> Emitter<'a> {
                             });
                             let e = Self::sel_expr(
                                 &in_bounds,
-                                &format!("--mload({})", addr),
+                                &format!("--mload({addr})"),
                                 &format!("var(--_1r{})", dst.expect_vreg()),
                             );
                             reg_now.insert(dst.expect_vreg(), e);
@@ -430,9 +338,9 @@ impl<'a> Emitter<'a> {
                             &mut trap_mem_parts,
                         );
                         mem_stores_raw.push(MemStoreByte {
-                            cell: format!("--mhalf({})", byte_addr),
-                            parity: format!("--mpar({})", byte_addr),
-                            addr: byte_addr.clone(),
+                            cell: format!("--mhalf({byte_addr})"),
+                            parity: format!("--mpar({byte_addr})"),
+                            addr: byte_addr,
                             val: Self::fold_mod(&Self::val_expr(&reg_now, *val), 256),
                             ok: in_bounds,
                         });
@@ -463,8 +371,7 @@ impl<'a> Emitter<'a> {
                             slot,
                             &mut trap_mem_parts,
                         );
-                        let ok = format!("calc({} * {})", ok_first, ok_last);
-                        mem_inc = Some((first, ok, *delta));
+                        mem_inc = Some((first, format!("calc({ok_first} * {ok_last})"), *delta));
                     }
                     Inst8Kind::Getchar { blocking: true } => {
                         if let Some(dst) = op.dst {
@@ -485,65 +392,41 @@ impl<'a> Emitter<'a> {
                             );
                         }
                     }
-                    Inst8Kind::Getchar { blocking: false } => {
-                        if let Some(dst) = op.dst {
-                            // Same read as Getchar, but 0xff instead of a
-                            // stall when no key is held.
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                Self::sel_expr(KB_READY, KB_BYTE, "255"),
-                            );
-                        }
-                    }
                     Inst8Kind::Putchar(v) => {
                         putchars.push(format!(" --i2char({})", Self::val_expr(&reg_now, *v)));
                     }
                     Inst8Kind::PutcharIf { val, enable } => {
-                        let v_expr = Self::val_expr(&reg_now, *val);
-                        let c_expr = Self::val_expr(&reg_now, *enable);
-                        putchars.push(format!(" --cond_char({}, {})", c_expr, v_expr));
-                    }
-                    Inst8Kind::RandomByte { lane } => {
-                        if let Some(dst) = op.dst {
-                            let a = lane;
-                            let b = (lane + 1) & 3;
-                            let c = (lane + 2) & 3;
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                format!(
-                                    "mod(calc(var(--rng{a}, 0) * var(--rng{b}, 0) + var(--rng{c}, 0) + 1), 256)"
-                                ),
-                            );
-                        }
+                        putchars.push(format!(
+                            " --cond_char({}, {})",
+                            Self::val_expr(&reg_now, *enable),
+                            Self::val_expr(&reg_now, *val)
+                        ));
                     }
                     Inst8Kind::CsStore { offset, val } => {
-                        let slot_off = (*offset) / 2;
-                        let parity = (*offset) % 2;
-                        let idx = Self::var_with_offset("var(--_1cs_sp)", slot_off as i64);
+                        let idx = Self::var_with_offset("var(--_1cs_sp)", (*offset / 2) as i64);
                         let ok = self.cs_bounds_check(&idx, false, &mut trap_cs_parts);
                         cs_stores.push(CsStore {
                             idx,
-                            parity: format!("{}", parity),
+                            parity: ((*offset) % 2).to_string(),
                             val: Self::fold_mod(&Self::val_expr(&reg_now, *val), 256),
                             ok,
                         });
                     }
                     Inst8Kind::CsLoad { offset } => {
                         if let Some(dst) = op.dst {
-                            let slot_off = (*offset) / 2;
-                            let parity = (*offset) % 2;
-                            let idx = Self::var_with_offset("var(--_1cs_sp)", slot_off as i64);
+                            let idx = Self::var_with_offset("var(--_1cs_sp)", (*offset / 2) as i64);
                             let ok = self.cs_bounds_check(&idx, false, &mut trap_cs_parts);
+                            let parity = (*offset) % 2;
                             cs_reads.push(CsRead {
                                 idx: idx.clone(),
-                                parity: format!("{}", parity),
+                                parity: parity.to_string(),
                                 ok: ok.clone(),
                             });
                             let word = self.read_cs_call(&idx);
                             let load = if parity == 0 {
-                                format!("--mlo({})", word)
+                                format!("--mlo({word})")
                             } else {
-                                format!("--mhi({})", word)
+                                format!("--mhi({word})")
                             };
                             reg_now.insert(
                                 dst.expect_vreg(),
@@ -561,7 +444,7 @@ impl<'a> Emitter<'a> {
                         cs_stores.push(CsStore {
                             idx,
                             parity: "2".to_string(),
-                            val: format!("{}", val.index()),
+                            val: val.index().to_string(),
                             ok,
                         });
                     }
@@ -589,31 +472,14 @@ impl<'a> Emitter<'a> {
                     Inst8Kind::ExcFlagSet { val } => {
                         exc_flag_set_expr = Some(Self::val_expr(&reg_now, *val));
                     }
-                    Inst8Kind::ExcFlagGet => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(dst.expect_vreg(), "var(--_1exc_flag)".to_string());
-                        }
-                    }
                     Inst8Kind::ExcTagSet { lane, val } => {
                         exc_tag_set_exprs[*lane as usize] = Some(Self::val_expr(&reg_now, *val));
-                    }
-                    Inst8Kind::ExcTagGet { lane } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(dst.expect_vreg(), format!("var(--_1exc_tag_{})", lane));
-                        }
                     }
                     Inst8Kind::ExcPayloadSet { lane, val } => {
                         exc_payload_set_exprs[*lane as usize] =
                             Some(Self::val_expr(&reg_now, *val));
                     }
-                    Inst8Kind::ExcPayloadGet { lane } => {
-                        if let Some(dst) = op.dst {
-                            reg_now.insert(
-                                dst.expect_vreg(),
-                                format!("var(--_1exc_payload_{})", lane),
-                            );
-                        }
-                    }
+                    _ => {}
                 }
             }
 
@@ -628,99 +494,70 @@ impl<'a> Emitter<'a> {
 
             let mut term = self.emit_terminator(cycle, &mut reg_now, loaded_pc_expr);
 
-            if self.mem_trap {
-                Self::dedupe_bounds_checks(&mut trap_mem_parts);
-                let trap_mem = Self::clamp_sum_or_zero(&trap_mem_parts);
-
-                if trap_mem != "0" {
-                    term.pc_expr = Self::sel_expr(
-                        &trap_mem,
-                        &TrapCode::InvalidMemoryAccess.pc().to_string(),
-                        &term.pc_expr,
-                    );
+            let mut apply_trap = |enabled: bool, parts: &mut Vec<String>, code: TrapCode| {
+                if !enabled {
+                    return;
                 }
-                term.trap_expr = match (term.trap_expr.as_str(), trap_mem.as_str()) {
-                    ("0", "0") => "0".to_string(),
-                    ("0", _) => trap_mem.clone(),
-                    (_, "0") => term.trap_expr.clone(),
-                    _ => format!("min(1, calc(({}) + ({})))", term.trap_expr, trap_mem),
-                };
-            }
-
-            if self.uses_callstack() && self.cs_trap {
-                Self::dedupe_bounds_checks(&mut trap_cs_parts);
-                let trap_cs = Self::clamp_sum_or_zero(&trap_cs_parts);
-
-                if trap_cs != "0" {
-                    term.pc_expr = Self::sel_expr(
-                        &trap_cs,
-                        &TrapCode::CallstackOverflow.pc().to_string(),
-                        &term.pc_expr,
-                    );
+                Self::dedupe_bounds_checks(parts);
+                let trap = Self::clamp_sum_or_zero(parts);
+                if trap != "0" {
+                    term.pc_expr = Self::sel_expr(&trap, &code.pc().to_string(), &term.pc_expr);
                 }
-                term.trap_expr = match (term.trap_expr.as_str(), trap_cs.as_str()) {
-                    ("0", "0") => "0".to_string(),
-                    ("0", _) => trap_cs.clone(),
+                term.trap_expr = match (term.trap_expr.as_str(), trap.as_str()) {
+                    ("0", _) => trap,
                     (_, "0") => term.trap_expr.clone(),
-                    _ => format!("min(1, calc(({}) + ({})))", term.trap_expr, trap_cs),
+                    _ => format!("min(1, calc(({}) + ({trap})))", term.trap_expr),
                 };
-            }
+            };
+            apply_trap(
+                self.mem_trap,
+                &mut trap_mem_parts,
+                TrapCode::InvalidMemoryAccess,
+            );
+            apply_trap(
+                self.uses_callstack() && self.cs_trap,
+                &mut trap_cs_parts,
+                TrapCode::CallstackOverflow,
+            );
 
             if has_getchar {
-                term.pc_expr = Self::sel_expr(&getchar_ready, &term.pc_expr, &format!("{}", pc));
-                let _ = write!(
-                    wait_input_arms,
-                    "style(--_1pc: {}): --eq(var(--kb), -1); ",
-                    pc
-                );
+                term.pc_expr = Self::sel_expr(&getchar_ready, &term.pc_expr, &pc.to_string());
+                Self::push_arm(&mut wait_input_arms, pc, "--eq(var(--kb), -1)");
             }
 
-            let fallthrough_pc_expr = format!("{}", pc.saturating_add(1));
-            let is_trivial_fallthrough =
-                term.trap_expr == "0" && term.pc_expr == fallthrough_pc_expr;
-            if !is_trivial_fallthrough {
-                let _ = write!(pc_arms, "style(--_1pc: {}): {}; ", pc, term.pc_expr);
+            let fallthrough_pc_expr = pc.saturating_add(1).to_string();
+            if !(term.trap_expr == "0" && term.pc_expr == fallthrough_pc_expr) {
+                Self::push_arm(&mut pc_arms, pc, &term.pc_expr);
             }
             if let Some(exit_code) = &term.exit_code_expr {
-                let _ = write!(ra_arms, "style(--_1pc: {}): {}; ", pc, exit_code);
+                Self::push_arm(&mut ra_arms, pc, exit_code);
             }
 
             if let Some(cop_setup) = cop_setup {
-                let _ = write!(
-                    cop_op_arms,
-                    "style(--_1pc: {}): {}; ",
-                    pc, cop_setup.op_code
-                );
+                Self::push_arm(&mut cop_op_arms, pc, cop_setup.op_code);
                 for lane in 0..4usize {
-                    let _ = write!(
-                        cop_a_arms[lane],
-                        "style(--_1pc: {}): {}; ",
-                        pc, cop_setup.lhs[lane]
-                    );
-                    let _ = write!(
-                        cop_b_arms[lane],
-                        "style(--_1pc: {}): {}; ",
-                        pc, cop_setup.rhs[lane]
-                    );
+                    Self::push_arm(&mut cop_a_arms[lane], pc, &cop_setup.lhs[lane]);
+                    Self::push_arm(&mut cop_b_arms[lane], pc, &cop_setup.rhs[lane]);
                 }
             }
 
             if !putchars.is_empty() {
-                let append = putchars.concat();
-                let fb_expr = format!("var(--_1fb){}", append);
-                let _ = write!(fb_arms, "style(--_1pc: {}): {}; ", pc, fb_expr);
+                Self::push_arm(
+                    &mut fb_arms,
+                    pc,
+                    format!("var(--_1fb){}", putchars.concat()),
+                );
             }
 
             // A run-once entry executes when every register and global still
             // holds its initial value, so writing that value again is a no-op.
             let at_start = self.entry_runs_once && pc == self.entry_pc;
             for (r, expr) in reg_now {
-                let idx = r as usize;
                 if at_start && expr.trim() == "0" {
                     continue;
                 }
-                if idx < r_arms.len() {
-                    let _ = write!(r_arms[idx], "style(--_1pc: {}): {}; ", pc, expr);
+                if let Some(arms) = r_arms.get_mut(r as usize) {
+                    Self::push_arm(arms, pc, &expr);
                 }
             }
 
@@ -728,169 +565,129 @@ impl<'a> Emitter<'a> {
                 if at_start && expr.trim() == self.program.global_init_byte(g, lane).to_string() {
                     continue;
                 }
-                let arms = g_arms.entry((g, lane)).or_default();
-                let _ = write!(arms, "style(--_1pc: {}): {}; ", pc, expr);
+                Self::push_arm(g_arms.entry((g, lane)).or_default(), pc, &expr);
             }
 
             let mem_stores = Self::pair_mem_stores(mem_stores_raw);
             for s in 0..self.max_mem_store_slots {
                 if let Some(ms) = mem_stores.get(s) {
-                    let _ = write!(
-                        ms_cell_arms[s],
-                        "style(--_1pc: {}): {}; ",
-                        pc, ms.first.cell
-                    );
-                    let _ = write!(
-                        ms_par_arms[s],
-                        "style(--_1pc: {}): {}; ",
-                        pc, ms.first.parity
-                    );
-                    let _ = write!(ms_val_arms[s], "style(--_1pc: {}): {}; ", pc, ms.first.val);
-                    let _ = write!(ms_ok_arms[s], "style(--_1pc: {}): {}; ", pc, ms.first.ok);
-                    let _ = write!(
-                        ms_addr_arms[s],
-                        "style(--_1pc: {}): {}; ",
-                        pc,
-                        Self::gated_index_expr(&ms.first.ok, &ms.first.addr)
-                    );
-                    if let Some(msb) = &ms.second {
-                        let _ = write!(
-                            ms_addr_arms_b[s],
-                            "style(--_1pc: {}): {}; ",
-                            pc,
-                            Self::gated_index_expr(&msb.ok, &msb.addr)
-                        );
-                        let _ = write!(ms_cell_arms_b[s], "style(--_1pc: {}): {}; ", pc, msb.cell);
-                        let _ = write!(ms_par_arms_b[s], "style(--_1pc: {}): {}; ", pc, msb.parity);
-                        let _ = write!(ms_val_arms_b[s], "style(--_1pc: {}): {}; ", pc, msb.val);
-                        let _ = write!(ms_ok_arms_b[s], "style(--_1pc: {}): {}; ", pc, msb.ok);
+                    for (half, byte) in [(0, Some(&ms.first)), (1, ms.second.as_ref())] {
+                        if let Some(b) = byte {
+                            Self::push_arm(&mut ms_arms[half].cell[s], pc, &b.cell);
+                            Self::push_arm(&mut ms_arms[half].par[s], pc, &b.parity);
+                            Self::push_arm(&mut ms_arms[half].val[s], pc, &b.val);
+                            Self::push_arm(&mut ms_arms[half].ok[s], pc, &b.ok);
+                            Self::push_arm(
+                                &mut ms_arms[half].addr[s],
+                                pc,
+                                Self::gated_index_expr(&b.ok, &b.addr),
+                            );
+                        }
                     }
                 }
             }
             if let Some((first, ok, delta)) = &mem_inc {
                 let cell = format!("round(down, {} / 2)", Self::paren_if_needed(first));
-                let _ = write!(
-                    mik_arms,
-                    "style(--_1pc: {}): {}; ",
+                Self::push_arm(&mut mik_arms, pc, Self::gated_index_expr(ok, &cell));
+                Self::push_arm(
+                    &mut mio_arms,
                     pc,
-                    Self::gated_index_expr(ok, &cell)
+                    format!("mod({}, 2)", Self::calc_inner(first)),
                 );
-                let _ = write!(
-                    mio_arms,
-                    "style(--_1pc: {}): mod({}, 2); ",
-                    pc,
-                    Self::calc_inner(first)
-                );
-                let _ = write!(mid_arms, "style(--_1pc: {}): {}; ", pc, *delta as i32);
+                Self::push_arm(&mut mid_arms, pc, *delta as i32);
             }
-            for s in 0..self.max_mem_read_slots {
-                if let Some(mr) = mem_reads.get(s) {
-                    let _ = write!(mr_idx_arms[s], "style(--_1pc: {}): {}; ", pc, mr.byte);
-                    let _ = write!(mr_ok_arms[s], "style(--_1pc: {}): {}; ", pc, mr.ok);
-                }
+            for (s, mr) in mem_reads.iter().enumerate().take(self.max_mem_read_slots) {
+                Self::push_arm(&mut mr_idx_arms[s], pc, &mr.byte);
+                Self::push_arm(&mut mr_ok_arms[s], pc, &mr.ok);
             }
 
             if self.uses_callstack() {
-                for s in 0..self.max_cs_store_slots {
-                    if let Some(cs) = cs_stores.get(s) {
-                        let _ = write!(csw_idx_arms[s], "style(--_1pc: {}): {}; ", pc, cs.idx);
-                        let _ = write!(csw_par_arms[s], "style(--_1pc: {}): {}; ", pc, cs.parity);
-                        let _ = write!(csw_ok_arms[s], "style(--_1pc: {}): {}; ", pc, cs.ok);
-                        let target = Self::gated_index_expr(&cs.ok, &cs.idx);
-                        let (lo_val, hi_val) = match cs.parity.as_str() {
-                            "0" => (Some(cs.val.clone()), None),
-                            "1" => (None, Some(cs.val.clone())),
-                            _ => (
-                                Some(Self::fold_mod(&cs.val, 256)),
-                                Some(match cs.val.parse::<i64>() {
-                                    Ok(v) => (v.div_euclid(256)).rem_euclid(256).to_string(),
-                                    Err(_) => format!("--mhi({})", cs.val),
-                                }),
-                            ),
-                        };
-                        if let Some(v) = lo_val {
-                            let _ = write!(csw_lo_arms[s], "style(--_1pc: {}): {}; ", pc, target);
-                            let _ = write!(csw_lov_arms[s], "style(--_1pc: {}): {}; ", pc, v);
-                        }
-                        if let Some(v) = hi_val {
-                            let _ = write!(csw_hi_arms[s], "style(--_1pc: {}): {}; ", pc, target);
-                            let _ = write!(csw_hiv_arms[s], "style(--_1pc: {}): {}; ", pc, v);
-                        }
+                for (s, cs) in cs_stores.iter().enumerate().take(self.max_cs_store_slots) {
+                    Self::push_arm(&mut csw_idx_arms[s], pc, &cs.idx);
+                    Self::push_arm(&mut csw_par_arms[s], pc, &cs.parity);
+                    Self::push_arm(&mut csw_ok_arms[s], pc, &cs.ok);
+                    let target = Self::gated_index_expr(&cs.ok, &cs.idx);
+                    let (lo_val, hi_val) = match cs.parity.as_str() {
+                        "0" => (Some(cs.val.clone()), None),
+                        "1" => (None, Some(cs.val.clone())),
+                        _ => (
+                            Some(Self::fold_mod(&cs.val, 256)),
+                            Some(match cs.val.parse::<i64>() {
+                                Ok(v) => v.div_euclid(256).rem_euclid(256).to_string(),
+                                Err(_) => format!("--mhi({})", cs.val),
+                            }),
+                        ),
+                    };
+                    if let Some(v) = lo_val {
+                        Self::push_arm(&mut csw_lo_arms[s], pc, &target);
+                        Self::push_arm(&mut csw_lov_arms[s], pc, &v);
+                    }
+                    if let Some(v) = hi_val {
+                        Self::push_arm(&mut csw_hi_arms[s], pc, &target);
+                        Self::push_arm(&mut csw_hiv_arms[s], pc, &v);
                     }
                 }
-                for s in 0..self.max_cs_read_slots {
-                    if let Some(cs) = cs_reads.get(s) {
-                        let _ = write!(csr_idx_arms[s], "style(--_1pc: {}): {}; ", pc, cs.idx);
-                        let _ = write!(csr_par_arms[s], "style(--_1pc: {}): {}; ", pc, cs.parity);
-                        let _ = write!(csr_ok_arms[s], "style(--_1pc: {}): {}; ", pc, cs.ok);
-                    }
+                for (s, cs) in cs_reads.iter().enumerate().take(self.max_cs_read_slots) {
+                    Self::push_arm(&mut csr_idx_arms[s], pc, &cs.idx);
+                    Self::push_arm(&mut csr_par_arms[s], pc, &cs.parity);
+                    Self::push_arm(&mut csr_ok_arms[s], pc, &cs.ok);
                 }
-            }
-
-            if self.uses_callstack()
-                && let Some(e) = cs_sp_expr
-            {
-                let _ = write!(cs_sp_arms, "style(--_1pc: {}): {}; ", pc, e);
+                if let Some(e) = cs_sp_expr {
+                    Self::push_arm(&mut cs_sp_arms, pc, &e);
+                }
             }
 
             if self.uses_exceptions {
                 if let Some(e) = exc_flag_set_expr {
-                    let _ = write!(exc_flag_arms, "style(--_1pc: {}): {}; ", pc, e);
+                    Self::push_arm(&mut exc_flag_arms, pc, &e);
                 }
                 for (lane, slot) in exc_tag_set_exprs.iter().enumerate() {
                     if let Some(e) = slot {
-                        let _ = write!(exc_tag_arms[lane], "style(--_1pc: {}): {}; ", pc, e);
+                        Self::push_arm(&mut exc_tag_arms[lane], pc, e);
                     }
                 }
             }
             if self.uses_exc_payload {
                 for (lane, slot) in exc_payload_set_exprs.iter().enumerate() {
                     if let Some(e) = slot {
-                        let _ = write!(exc_payload_arms[lane], "style(--_1pc: {}): {}; ", pc, e);
+                        Self::push_arm(&mut exc_payload_arms[lane], pc, e);
                     }
                 }
             }
         }
 
         let _ = writeln!(out, " --_1pc: var(--_2pc, {});", self.entry_pc);
-        let mut r_shadow_line = String::new();
-        for r in 0..self.program.num_vregs {
-            let _ = write!(r_shadow_line, " --_1r{}: var(--_2r{}, 0);", r, r);
-            if (r as usize + 1).is_multiple_of(8) {
-                let _ = writeln!(out, "{}", r_shadow_line);
-                r_shadow_line.clear();
-            }
-        }
-        if !r_shadow_line.is_empty() {
-            let _ = writeln!(out, "{}", r_shadow_line);
-        }
+        Self::emit_chunked_prefixed(
+            out,
+            8,
+            "",
+            (0..self.program.num_vregs).map(|r| format!(" --_1r{r}: var(--_2r{r}, 0);")),
+        );
         for g in 0..self.program.global_init.len() as u32 {
-            let mut g_shadow_line = String::new();
-            for lane in 0..4u8 {
-                let init = self.program.global_init_byte(g, lane);
-                let _ = write!(
-                    g_shadow_line,
-                    " {}: var({}, {});",
-                    Self::staged_global_lane_name(1, g, lane),
-                    Self::staged_global_lane_name(2, g, lane),
-                    init
-                );
-            }
-            let _ = writeln!(out, "{}", g_shadow_line);
+            let g_shadow_line: String = (0..4u8)
+                .map(|lane| {
+                    format!(
+                        " {}: var({}, {});",
+                        Self::staged_global_lane_name(1, g, lane),
+                        Self::staged_global_lane_name(2, g, lane),
+                        self.program.global_init_byte(g, lane)
+                    )
+                })
+                .collect();
+            let _ = writeln!(out, "{g_shadow_line}");
         }
         if self.uses_exc_payload {
             for lane in 0..4u8 {
                 let _ = writeln!(
                     out,
-                    " --_1exc_payload_{}: var(--_2exc_payload_{}, 0);",
-                    lane, lane
+                    " --_1exc_payload_{lane}: var(--_2exc_payload_{lane}, 0);"
                 );
             }
         }
         if self.uses_exceptions {
             let _ = writeln!(out, " --_1exc_flag: var(--_2exc_flag, 0);");
             for lane in 0..4u8 {
-                let _ = writeln!(out, " --_1exc_tag_{}: var(--_2exc_tag_{}, 0);", lane, lane);
+                let _ = writeln!(out, " --_1exc_tag_{lane}: var(--_2exc_tag_{lane}, 0);");
             }
         }
         if self.uses_callstack() {
@@ -906,41 +703,39 @@ impl<'a> Emitter<'a> {
             // All slot indicators default to 0: their consumers gate on the
             // companion `--msoN` active bit, which is also 0 when the slot
             // is not driven this cycle.
-            Self::emit_if_or_fallback(out, &format!("--msc{}", s), &ms_cell_arms[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--msp{}", s), &ms_par_arms[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--msv{}", s), &ms_val_arms[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--mso{}", s), &ms_ok_arms[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--msc{}b", s), &ms_cell_arms_b[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--msp{}b", s), &ms_par_arms_b[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--msv{}b", s), &ms_val_arms_b[s], "0");
-            Self::emit_if_or_fallback(out, &format!("--mso{}b", s), &ms_ok_arms_b[s], "0");
-            slot_consts.ms_val[s] = Self::arms_active_constant(&ms_val_arms[s], "0");
-            slot_consts.ms_val_b[s] = Self::arms_active_constant(&ms_val_arms_b[s], "0");
+            for (half, suf) in [(0, ""), (1, "b")] {
+                for (p, arms) in [
+                    ("msc", &ms_arms[half].cell[s]),
+                    ("msp", &ms_arms[half].par[s]),
+                    ("msv", &ms_arms[half].val[s]),
+                    ("mso", &ms_arms[half].ok[s]),
+                ] {
+                    Self::emit_if_or_fallback(out, &format!("--{p}{s}{suf}"), arms, "0");
+                }
+            }
+            slot_consts.ms_val[s] = Self::arms_active_constant(&ms_arms[0].val[s], "0");
+            slot_consts.ms_val_b[s] = Self::arms_active_constant(&ms_arms[1].val[s], "0");
         }
         if self.max_mem_store_slots > 0 {
             let mut merge_fn = String::new();
             self.emit_mem_dispatch_merge_function(
                 &mut merge_fn,
                 &slot_consts,
-                &ms_addr_arms,
-                &ms_addr_arms_b,
+                &ms_arms[0].addr,
+                &ms_arms[1].addr,
             );
             let _ = self.mem_merge_fn.set(merge_fn);
 
             let page_bytes = 2 * MEM_DIRTY_PAGE_CELLS;
             let mut any = Vec::new();
             for s in 0..self.max_mem_store_slots {
-                for (suffix, arms) in [("", &ms_addr_arms[s]), ("b", &ms_addr_arms_b[s])] {
+                for (suffix, arms) in [("", &ms_arms[0].addr[s]), ("b", &ms_arms[1].addr[s])] {
                     if arms.is_empty() {
                         continue;
                     }
-                    let j = format!("{}{}", s, suffix);
-                    Self::emit_if_or_fallback(out, &format!("--mta{}", j), arms, "-1");
-                    let _ = writeln!(
-                        out,
-                        " --mtp{}: round(down, var(--mta{}) / {});",
-                        j, j, page_bytes
-                    );
+                    let j = format!("{s}{suffix}");
+                    Self::emit_if_or_fallback(out, &format!("--mta{j}"), arms, "-1");
+                    let _ = writeln!(out, " --mtp{j}: round(down, var(--mta{j}) / {page_bytes});");
                     any.push(j);
                 }
             }
@@ -953,10 +748,9 @@ impl<'a> Emitter<'a> {
                 for j in [0, 2] {
                     let _ = writeln!(
                         out,
-                        " --mtpi{}: round(down, var(--mic{}) / {});",
-                        j, j, page_bytes
+                        " --mtpi{j}: round(down, var(--mic{j}) / {page_bytes});"
                     );
-                    any.push(format!("i{}", j));
+                    any.push(format!("i{j}"));
                 }
             }
             self.emit_dispatch_page_flags(out, "mwdp", "mtp", &any, self.page_count());
@@ -966,35 +760,38 @@ impl<'a> Emitter<'a> {
         Self::emit_slot_with_cse(out, "mro", &mr_ok_arms, "0");
 
         for (s, arms) in mb_arms.iter().enumerate() {
-            Self::emit_if_or_fallback(out, &format!("--mb{}", s), arms, "0");
+            Self::emit_if_or_fallback(out, &format!("--mb{s}"), arms, "0");
         }
 
         if self.js_coprocessor {
-            Self::emit_if_or_fallback(out, "--cop_op", &cop_op_arms, &format!("{}", COP_OP_NONE));
+            Self::emit_if_or_fallback(out, "--cop_op", &cop_op_arms, &COP_OP_NONE.to_string());
             for lane in 0..4usize {
-                Self::emit_if_or_fallback(out, &format!("--cop_a{}", lane), &cop_a_arms[lane], "0");
-                Self::emit_if_or_fallback(out, &format!("--cop_b{}", lane), &cop_b_arms[lane], "0");
+                Self::emit_if_or_fallback(out, &format!("--cop_a{lane}"), &cop_a_arms[lane], "0");
+                Self::emit_if_or_fallback(out, &format!("--cop_b{lane}"), &cop_b_arms[lane], "0");
             }
         }
 
         if self.uses_callstack() {
             Self::emit_slot_with_cse(out, "csi", &csw_idx_arms, "0");
             for (s, arms) in csw_par_arms.iter().enumerate() {
-                Self::emit_if_or_fallback(out, &format!("--csp{}", s), arms, "0");
+                Self::emit_if_or_fallback(out, &format!("--csp{s}"), arms, "0");
             }
             Self::emit_slot_with_cse(out, "cso", &csw_ok_arms, "0");
             if self.max_cs_store_slots > 0 {
                 let mut any = Vec::new();
                 for s in 0..self.max_cs_store_slots {
                     let j = s.to_string();
-                    Self::emit_if_or_fallback(out, &format!("--ctl{}", j), &csw_lo_arms[s], "-1");
-                    Self::emit_if_or_fallback(out, &format!("--cth{}", j), &csw_hi_arms[s], "-1");
-                    Self::emit_if_or_fallback(out, &format!("--cvl{}", j), &csw_lov_arms[s], "0");
-                    Self::emit_if_or_fallback(out, &format!("--cvh{}", j), &csw_hiv_arms[s], "0");
+                    for (p, arms, fb) in [
+                        ("ctl", &csw_lo_arms[s], "-1"),
+                        ("cth", &csw_hi_arms[s], "-1"),
+                        ("cvl", &csw_lov_arms[s], "0"),
+                        ("cvh", &csw_hiv_arms[s], "0"),
+                    ] {
+                        Self::emit_if_or_fallback(out, &format!("--{p}{j}"), arms, fb);
+                    }
                     let _ = writeln!(
                         out,
-                        " --ctp{}: round(down, max(var(--ctl{}), var(--cth{})) / {});",
-                        j, j, j, CALLSTACK_DIRTY_PAGE_CELLS
+                        " --ctp{j}: round(down, max(var(--ctl{j}), var(--cth{j})) / {CALLSTACK_DIRTY_PAGE_CELLS});"
                     );
                     any.push(j);
                 }
@@ -1002,7 +799,7 @@ impl<'a> Emitter<'a> {
             }
             Self::emit_slot_with_cse(out, "cri", &csr_idx_arms, "0");
             for (s, arms) in csr_par_arms.iter().enumerate().take(self.max_cs_read_slots) {
-                Self::emit_if_or_fallback(out, &format!("--crp{}", s), arms, "0");
+                Self::emit_if_or_fallback(out, &format!("--crp{s}"), arms, "0");
             }
             Self::emit_slot_with_cse(out, "cro", &csr_ok_arms, "0");
         }
@@ -1016,41 +813,39 @@ impl<'a> Emitter<'a> {
         if self.uses_exceptions {
             Self::emit_if_or_fallback(out, "--exc_flag", &exc_flag_arms, "var(--_1exc_flag)");
             for lane in 0..4u8 {
-                let fallback = format!("var(--_1exc_tag_{})", lane);
                 Self::emit_if_or_fallback(
                     out,
-                    &format!("--exc_tag_{}", lane),
+                    &format!("--exc_tag_{lane}"),
                     &exc_tag_arms[lane as usize],
-                    &fallback,
+                    &format!("var(--_1exc_tag_{lane})"),
                 );
             }
         }
         if self.uses_exc_payload {
             for lane in 0..4u8 {
-                let fallback = format!("var(--_1exc_payload_{})", lane);
                 Self::emit_if_or_fallback(
                     out,
-                    &format!("--exc_payload_{}", lane),
+                    &format!("--exc_payload_{lane}"),
                     &exc_payload_arms[lane as usize],
-                    &fallback,
+                    &format!("var(--_1exc_payload_{lane})"),
                 );
             }
         }
 
         for (r, arms) in r_arms.iter().enumerate() {
-            let fallback = format!("var(--_1r{})", r);
-            Self::emit_if_or_fallback(out, &format!("--r{}", r), arms, &fallback);
+            Self::emit_if_or_fallback(out, &format!("--r{r}"), arms, &format!("var(--_1r{r})"));
         }
 
         for g in 0..self.program.global_init.len() as u32 {
-            let mut g_line = String::new();
-            for lane in 0..4u8 {
-                let arms = g_arms.get(&(g, lane)).map(String::as_str).unwrap_or("");
-                let global_lane = Self::global_lane_name(g, lane);
-                let fallback = format!("var({})", Self::staged_global_lane_name(1, g, lane));
-                g_line.push_str(&Self::if_or_fallback_decl(&global_lane, arms, &fallback));
-            }
-            let _ = writeln!(out, "{}", g_line);
+            let g_line: String = (0..4u8)
+                .map(|lane| {
+                    let arms = g_arms.get(&(g, lane)).map(String::as_str).unwrap_or("");
+                    let global_lane = Self::global_lane_name(g, lane);
+                    let fallback = format!("var({})", Self::staged_global_lane_name(1, g, lane));
+                    Self::if_or_fallback_decl(&global_lane, arms, &fallback)
+                })
+                .collect();
+            let _ = writeln!(out, "{g_line}");
         }
 
         Self::emit_if_or_fallback(out, "--fb", &fb_arms, "var(--_1fb)");
@@ -1129,10 +924,14 @@ impl<'a> Emitter<'a> {
                 }
                 CallTarget::Pc(callee_pc) => {
                     for (src, dst) in args.iter().zip(callee_arg_vregs.iter()) {
-                        reg_now.insert(dst.b0.expect_vreg(), Self::val_expr(reg_now, src.b0));
-                        reg_now.insert(dst.b1.expect_vreg(), Self::val_expr(reg_now, src.b1));
-                        reg_now.insert(dst.b2.expect_vreg(), Self::val_expr(reg_now, src.b2));
-                        reg_now.insert(dst.b3.expect_vreg(), Self::val_expr(reg_now, src.b3));
+                        for (s, d) in [
+                            (src.b0, dst.b0),
+                            (src.b1, dst.b1),
+                            (src.b2, dst.b2),
+                            (src.b3, dst.b3),
+                        ] {
+                            reg_now.insert(d.expect_vreg(), Self::val_expr(reg_now, s));
+                        }
                     }
                     TermResult {
                         pc_expr: format!("{}", callee_pc.index()),
@@ -1186,28 +985,17 @@ impl<'a> Emitter<'a> {
     /// Strip redundant `calc(…)` / `min(1, …)` wrappers in a truthy context.
     fn strip_truthy_wrappers(s: &str) -> String {
         let mut cur = s.trim().to_string();
-        loop {
-            let next = if let Some(inner) =
-                cur.strip_prefix("calc(").and_then(|t| t.strip_suffix(')'))
-                && Self::balanced_parens(inner)
-                && Self::is_atomic_css_value(inner.trim())
-            {
-                inner.trim().to_string()
-            } else if let Some(inner) = cur
-                .strip_prefix("min(1, ")
-                .and_then(|t| t.strip_suffix(')'))
-                && Self::balanced_parens(inner)
-                && Self::is_atomic_css_value(inner.trim())
-            {
-                inner.trim().to_string()
-            } else {
-                return cur;
-            };
+        while let Some(next) = ["calc(", "min(1, "].into_iter().find_map(|pfx| {
+            let inner = cur.strip_prefix(pfx)?.strip_suffix(')')?;
+            (Self::balanced_parens(inner) && Self::is_atomic_css_value(inner.trim()))
+                .then(|| inner.trim().to_string())
+        }) {
             if next == cur {
-                return cur;
+                break;
             }
             cur = next;
         }
+        cur
     }
 
     /// True when `s` is an atomic CSS value (literal, `var(…)`, or fn call).
@@ -1399,89 +1187,53 @@ impl<'a> Emitter<'a> {
 
     /// Emit `--lt(l, r)` with constant-offset folding.
     pub(super) fn lt_expr(l: &str, r: &str) -> String {
+        Self::cmp_expr(l, r, true)
+    }
+
+    /// Emit `--ge(l, r)` with constant-offset folding.
+    pub(super) fn ge_expr(l: &str, r: &str) -> String {
+        Self::cmp_expr(l, r, false)
+    }
+
+    fn cmp_expr(l: &str, r: &str, is_lt: bool) -> String {
         let (l, r) = (l.trim(), r.trim());
-        if let (Ok(a), Ok(b)) = (l.parse::<i64>(), r.parse::<i64>()) {
-            return if a < b {
-                "1".to_string()
-            } else {
-                "0".to_string()
-            };
+        let name = if is_lt { "lt" } else { "ge" };
+        let b = |cond: bool| if cond == is_lt { "1" } else { "0" }.to_string();
+        if let (Ok(a), Ok(c)) = (l.parse::<i64>(), r.parse::<i64>()) {
+            return b(a < c);
         }
         // Fold a byte-valued var against an out-of-range bound to a constant.
         if let Ok(k) = r.parse::<i64>() {
             if Self::is_byte_valued_var(l) {
                 if k <= 0 {
-                    return "0".to_string();
+                    return b(false);
                 }
                 if k > 255 {
-                    return "1".to_string();
+                    return b(true);
                 }
             }
             if let Some((base, n)) = Self::try_split_calc_offset(l)
                 && n != 0
             {
-                return format!("--lt({}, {})", base, k - n);
+                return format!("--{name}({base}, {})", k - n);
             }
         }
         if let Ok(k) = l.parse::<i64>() {
             if Self::is_byte_valued_var(r) {
                 if k < 0 {
-                    return "1".to_string();
+                    return b(true);
                 }
                 if k >= 255 {
-                    return "0".to_string();
+                    return b(false);
                 }
             }
             if let Some((base, n)) = Self::try_split_calc_offset(r)
                 && n != 0
             {
-                return format!("--lt({}, {})", k - n, base);
+                return format!("--{name}({}, {base})", k - n);
             }
         }
-        format!("--lt({}, {})", l, r)
-    }
-
-    /// Emit `--ge(l, r)` with constant-offset folding.
-    pub(super) fn ge_expr(l: &str, r: &str) -> String {
-        let (l, r) = (l.trim(), r.trim());
-        if let (Ok(a), Ok(b)) = (l.parse::<i64>(), r.parse::<i64>()) {
-            return if a >= b {
-                "1".to_string()
-            } else {
-                "0".to_string()
-            };
-        }
-        if let Ok(k) = r.parse::<i64>() {
-            if Self::is_byte_valued_var(l) {
-                if k <= 0 {
-                    return "1".to_string();
-                }
-                if k > 255 {
-                    return "0".to_string();
-                }
-            }
-            if let Some((base, n)) = Self::try_split_calc_offset(l)
-                && n != 0
-            {
-                return format!("--ge({}, {})", base, k - n);
-            }
-        }
-        if let Ok(k) = l.parse::<i64>() {
-            if Self::is_byte_valued_var(r) {
-                if k < 0 {
-                    return "0".to_string();
-                }
-                if k >= 255 {
-                    return "1".to_string();
-                }
-            }
-            if let Some((base, n)) = Self::try_split_calc_offset(r)
-                && n != 0
-            {
-                return format!("--ge({}, {})", k - n, base);
-            }
-        }
-        format!("--ge({}, {})", l, r)
+        format!("--{name}({l}, {r})")
     }
 
     fn read_cs_call(&self, idx: &str) -> String {
@@ -1524,20 +1276,7 @@ impl<'a> Emitter<'a> {
 
     pub(super) fn peel_calc(s: &str) -> Option<&str> {
         let inner = s.strip_prefix("calc(")?.strip_suffix(')')?;
-        let mut depth: i32 = 0;
-        for b in inner.bytes() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    if depth == 0 {
-                        return None;
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        if depth == 0 { Some(inner) } else { None }
+        Self::balanced_parens(inner).then_some(inner)
     }
 
     pub(super) fn is_atomic_calc_term(expr: &str) -> bool {
@@ -1682,12 +1421,7 @@ impl<'a> Emitter<'a> {
         addr_slot.insert(*addr, s);
         let lo = Self::val_expr(reg_now, addr.lo);
         let hi = Self::val_expr(reg_now, addr.hi);
-        let _ = write!(
-            mb_arms[s],
-            "style(--_1pc: {}): {}; ",
-            pc,
-            Self::byte_pair_expr(&lo, &hi, 0)
-        );
+        Self::push_arm(&mut mb_arms[s], pc, Self::byte_pair_expr(&lo, &hi, 0));
         Some(s)
     }
 
@@ -1763,25 +1497,9 @@ impl<'a> Emitter<'a> {
             return true;
         }
         // `mod(<inner>, 2)` is always 0 or 1.
-        if let Some(rest) = t.strip_prefix("mod(")
-            && let Some(inner) = rest.strip_suffix(", 2)")
-        {
-            // Ensure the trailing ", 2)" closes the mod call and isn't
-            // nested inside a deeper expression.
-            let mut depth = 0i32;
-            for b in inner.bytes() {
-                match b {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                if depth < 0 {
-                    return false;
-                }
-            }
-            return depth == 0;
-        }
-        false
+        t.strip_prefix("mod(")
+            .and_then(|r| r.strip_suffix(", 2)"))
+            .is_some_and(Self::balanced_parens)
     }
 
     pub(super) fn word_bytes_expr(now: &HashMap<u16, String>, w: Word) -> [String; 4] {
@@ -2247,13 +1965,16 @@ impl<'a> Emitter<'a> {
         Self::read_call("--byte_clz", 256, &Self::sanitize_byte_arg(byte), None)
     }
 
+    fn is_known_byte_expr(trimmed: &str) -> bool {
+        Self::is_byte_valued_var(trimmed)
+            || trimmed.starts_with("mod(")
+            || trimmed.parse::<i64>().is_ok_and(|n| (0..=255).contains(&n))
+    }
+
     /// Normalize byte expr for table-lookup, eliding redundant mod-256 wrap.
     fn sanitize_byte_arg(byte: &str) -> String {
         let trimmed = byte.trim();
-        if Self::is_byte_valued_var(trimmed)
-            || trimmed.starts_with("mod(")
-            || trimmed.parse::<i64>().is_ok_and(|n| (0..=255).contains(&n))
-        {
+        if Self::is_known_byte_expr(trimmed) {
             return trimmed.to_string();
         }
         format!("mod(calc({} + 256), 256)", Self::paren_if_needed(byte))
@@ -2374,14 +2095,15 @@ impl<'a> Emitter<'a> {
             1 | 2 | 4 => {
                 let p = 1u32 << amount;
                 let q = 1u32 << (8 - amount);
-                let lo = |x: &str| format!("mod(calc(({}) * {}), 256)", x, p);
-                let carry = |x: &str| format!("round(down, calc(({}) / {}))", x, q);
-                [
-                    format!("mod(calc(({}) + ({})), 256)", lo(&word[0]), carry(&word[3])),
-                    format!("mod(calc(({}) + ({})), 256)", lo(&word[1]), carry(&word[0])),
-                    format!("mod(calc(({}) + ({})), 256)", lo(&word[2]), carry(&word[1])),
-                    format!("mod(calc(({}) + ({})), 256)", lo(&word[3]), carry(&word[2])),
-                ]
+                let lo = |x: &str| format!("mod(calc(({x}) * {p}), 256)");
+                let carry = |x: &str| format!("round(down, calc(({x}) / {q}))");
+                std::array::from_fn(|i| {
+                    format!(
+                        "mod(calc(({}) + ({})), 256)",
+                        lo(&word[i]),
+                        carry(&word[(i + 3) % 4])
+                    )
+                })
             }
             8 => [
                 word[3].clone(),
@@ -2405,14 +2127,15 @@ impl<'a> Emitter<'a> {
             1 | 2 | 4 => {
                 let p = 1u32 << amount;
                 let q = 1u32 << (8 - amount);
-                let hi = |x: &str| format!("round(down, calc(({}) / {}))", x, p);
-                let carry = |x: &str| format!("calc(mod(({}), {}) * {})", x, p, q);
-                [
-                    format!("mod(calc(({}) + ({})), 256)", hi(&word[0]), carry(&word[1])),
-                    format!("mod(calc(({}) + ({})), 256)", hi(&word[1]), carry(&word[2])),
-                    format!("mod(calc(({}) + ({})), 256)", hi(&word[2]), carry(&word[3])),
-                    format!("mod(calc(({}) + ({})), 256)", hi(&word[3]), carry(&word[0])),
-                ]
+                let hi = |x: &str| format!("round(down, calc(({x}) / {p}))");
+                let carry = |x: &str| format!("calc(mod(({x}), {p}) * {q})");
+                std::array::from_fn(|i| {
+                    format!(
+                        "mod(calc(({}) + ({})), 256)",
+                        hi(&word[i]),
+                        carry(&word[(i + 1) % 4])
+                    )
+                })
             }
             8 => [
                 word[1].clone(),
@@ -2434,10 +2157,7 @@ impl<'a> Emitter<'a> {
         // The hex helper expects a byte in 0..=255. Byte-valued vars and
         // already-mod-256'd expressions skip the defensive `+ 256` wrap.
         let trimmed = expr.trim();
-        let b = if Self::is_byte_valued_var(trimmed)
-            || trimmed.starts_with("mod(")
-            || trimmed.parse::<i64>().is_ok_and(|n| (0..=255).contains(&n))
-        {
+        let b = if Self::is_known_byte_expr(trimmed) {
             trimmed.to_string()
         } else {
             format!("mod(calc(({}) + 256), 256)", expr)
@@ -2558,6 +2278,26 @@ impl<'a> Emitter<'a> {
             .map(|k| Self::byte_bit_expr(&rhs[0], k))
             .collect::<Vec<_>>();
 
+        let scan32 = |order: [usize; 4], byte_fn: fn(&str) -> String| {
+            let c0 = byte_fn(&lhs[order[0]]);
+            let c1 = format!("calc(8 + ({}))", byte_fn(&lhs[order[1]]));
+            let c2 = format!("calc(16 + ({}))", byte_fn(&lhs[order[2]]));
+            let c3 = format!("calc(24 + ({}))", byte_fn(&lhs[order[3]]));
+            let nz0 = Self::ne_expr(&lhs[order[0]], "0");
+            let nz1 = Self::ne_expr(&lhs[order[1]], "0");
+            let nz2 = Self::ne_expr(&lhs[order[2]], "0");
+            let z0 = Self::flip_bool(&nz0);
+            let z1 = Self::flip_bool(&nz1);
+            let z2 = Self::flip_bool(&nz2);
+            let out0 = format!(
+                "calc(({nz0}) * ({c0}) + (({z0}) * ({nz1})) * ({c1}) + (({z0}) * ({z1}) * ({nz2})) * ({c2}) + (({z0}) * ({z1}) * ({z2})) * ({c3}))"
+            );
+            (
+                [out0, "0".to_string(), "0".to_string(), "0".to_string()],
+                "0".to_string(),
+            )
+        };
+
         let (ret, trap) = match builtin {
             crate::ir8::BuiltinId::DivU32
             | crate::ir8::BuiltinId::RemU32
@@ -2567,86 +2307,26 @@ impl<'a> Emitter<'a> {
                 // If one reaches emit-time builtin dispatch, trap explicitly.
                 (Self::zero_word_expr(), "1".to_string())
             }
-            crate::ir8::BuiltinId::Shl32 => {
+            crate::ir8::BuiltinId::Shl32
+            | crate::ir8::BuiltinId::ShrU32
+            | crate::ir8::BuiltinId::ShrS32
+            | crate::ir8::BuiltinId::Rotl32
+            | crate::ir8::BuiltinId::Rotr32 => {
+                let stage: fn(&[String; 4], u8) -> [String; 4] = match builtin {
+                    crate::ir8::BuiltinId::Shl32 => Self::shl_stage_expr,
+                    crate::ir8::BuiltinId::ShrU32 => Self::shr_u_stage_expr,
+                    crate::ir8::BuiltinId::ShrS32 => Self::shr_s_stage_expr,
+                    crate::ir8::BuiltinId::Rotl32 => Self::rotl_stage_expr,
+                    _ => Self::rotr_stage_expr,
+                };
                 let mut out = lhs.clone();
                 for (idx, amount) in [1u8, 2, 4, 8, 16].into_iter().enumerate() {
-                    let sh = Self::shl_stage_expr(&out, amount);
-                    out = Self::word_sel_expr(&s_bits[idx], sh, out);
+                    out = Self::word_sel_expr(&s_bits[idx], stage(&out, amount), out);
                 }
                 (out, "0".to_string())
             }
-            crate::ir8::BuiltinId::ShrU32 => {
-                let mut out = lhs.clone();
-                for (idx, amount) in [1u8, 2, 4, 8, 16].into_iter().enumerate() {
-                    let sh = Self::shr_u_stage_expr(&out, amount);
-                    out = Self::word_sel_expr(&s_bits[idx], sh, out);
-                }
-                (out, "0".to_string())
-            }
-            crate::ir8::BuiltinId::ShrS32 => {
-                let mut out = lhs.clone();
-                for (idx, amount) in [1u8, 2, 4, 8, 16].into_iter().enumerate() {
-                    let sh = Self::shr_s_stage_expr(&out, amount);
-                    out = Self::word_sel_expr(&s_bits[idx], sh, out);
-                }
-                (out, "0".to_string())
-            }
-            crate::ir8::BuiltinId::Rotl32 => {
-                let mut out = lhs.clone();
-                for (idx, amount) in [1u8, 2, 4, 8, 16].into_iter().enumerate() {
-                    let sh = Self::rotl_stage_expr(&out, amount);
-                    out = Self::word_sel_expr(&s_bits[idx], sh, out);
-                }
-                (out, "0".to_string())
-            }
-            crate::ir8::BuiltinId::Rotr32 => {
-                let mut out = lhs.clone();
-                for (idx, amount) in [1u8, 2, 4, 8, 16].into_iter().enumerate() {
-                    let sh = Self::rotr_stage_expr(&out, amount);
-                    out = Self::word_sel_expr(&s_bits[idx], sh, out);
-                }
-                (out, "0".to_string())
-            }
-            crate::ir8::BuiltinId::Clz32 => {
-                let c3 = Self::byte_clz_expr(&lhs[3]);
-                let c2 = format!("calc(8 + ({}))", Self::byte_clz_expr(&lhs[2]));
-                let c1 = format!("calc(16 + ({}))", Self::byte_clz_expr(&lhs[1]));
-                let c0 = format!("calc(24 + ({}))", Self::byte_clz_expr(&lhs[0]));
-                let nz3 = Self::ne_expr(&lhs[3], "0");
-                let nz2 = Self::ne_expr(&lhs[2], "0");
-                let nz1 = Self::ne_expr(&lhs[1], "0");
-                let z3 = Self::flip_bool(&nz3);
-                let z2 = Self::flip_bool(&nz2);
-                let z1 = Self::flip_bool(&nz1);
-                let out0 = format!(
-                    "calc(({}) * ({}) + (({}) * ({})) * ({}) + (({}) * ({}) * ({})) * ({}) + (({}) * ({}) * ({})) * ({}))",
-                    nz3, c3, z3, nz2, c2, z3, z2, nz1, c1, z3, z2, z1, c0
-                );
-                (
-                    [out0, "0".to_string(), "0".to_string(), "0".to_string()],
-                    "0".to_string(),
-                )
-            }
-            crate::ir8::BuiltinId::Ctz32 => {
-                let c0 = Self::byte_ctz_expr(&lhs[0]);
-                let c1 = format!("calc(8 + ({}))", Self::byte_ctz_expr(&lhs[1]));
-                let c2 = format!("calc(16 + ({}))", Self::byte_ctz_expr(&lhs[2]));
-                let c3 = format!("calc(24 + ({}))", Self::byte_ctz_expr(&lhs[3]));
-                let nz0 = Self::ne_expr(&lhs[0], "0");
-                let nz1 = Self::ne_expr(&lhs[1], "0");
-                let nz2 = Self::ne_expr(&lhs[2], "0");
-                let z0 = Self::flip_bool(&nz0);
-                let z1 = Self::flip_bool(&nz1);
-                let z2 = Self::flip_bool(&nz2);
-                let out0 = format!(
-                    "calc(({}) * ({}) + (({}) * ({})) * ({}) + (({}) * ({}) * ({})) * ({}) + (({}) * ({}) * ({})) * ({}))",
-                    nz0, c0, z0, nz1, c1, z0, z1, nz2, c2, z0, z1, z2, c3
-                );
-                (
-                    [out0, "0".to_string(), "0".to_string(), "0".to_string()],
-                    "0".to_string(),
-                )
-            }
+            crate::ir8::BuiltinId::Clz32 => scan32([3, 2, 1, 0], Self::byte_clz_expr),
+            crate::ir8::BuiltinId::Ctz32 => scan32([0, 1, 2, 3], Self::byte_ctz_expr),
             crate::ir8::BuiltinId::Popcnt32 => {
                 let out0 = format!(
                     "calc(({}) + ({}) + ({}) + ({}))",
@@ -2872,50 +2552,24 @@ impl<'a> Emitter<'a> {
     /// returns None. Only considers literal values — arms with calc/var
     /// expressions disqualify the slot.
     pub(super) fn arms_active_constant(arms: &str, fallback: &str) -> Option<String> {
-        let mut common: Option<String> = None;
-        let mut saw_arm = false;
-        let bytes = arms.as_bytes();
-        let mut start = 0usize;
-        let mut depth = 0i32;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b';' if depth == 0 => {
-                    let arm = arms[start..i].trim();
-                    if !arm.is_empty() {
-                        saw_arm = true;
-                        let value_start = arm.rfind("): ").map(|idx| idx + 3);
-                        let val = {
-                            let p = value_start?;
-                            arm[p..].trim()
-                        };
-                        if val.parse::<i64>().is_err() {
-                            return None;
-                        }
-                        match &common {
-                            None => common = Some(val.to_string()),
-                            Some(c) if c == val => {}
-                            _ => return None,
-                        }
-                    }
-                    i += 1;
-                    while i < bytes.len() && bytes[i] == b' ' {
-                        i += 1;
-                    }
-                    start = i;
-                    continue;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        if !saw_arm {
+        let parsed = Self::split_top_level_arms(arms);
+        if parsed.is_empty() {
             let fb = fallback.trim();
             return fb.parse::<i64>().ok().map(|_| fb.to_string());
         }
-        common
+        let mut common: Option<&str> = None;
+        for arm in parsed {
+            let val = arm[arm.rfind("): ")? + 3..].trim();
+            if val.parse::<i64>().is_err() {
+                return None;
+            }
+            match common {
+                None => common = Some(val),
+                Some(c) if c == val => {}
+                _ => return None,
+            }
+        }
+        common.map(str::to_string)
     }
 
     /// Folds `mod(value, modulus)` when both arguments are integer literals,
