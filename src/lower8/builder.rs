@@ -58,7 +58,8 @@ pub(super) struct FuncBuilder {
     pub(super) curr_blk: Pc,
     pub(super) curr_insts: Vec<Inst8>,
     pub(super) blocks: Vec<BasicBlock8>,
-    pub(super) next_blk_idx: u16,
+    pub(super) allocated_entry: bool,
+    pub(super) next_blk_pc: u32,
 }
 
 impl FuncBuilder {
@@ -67,6 +68,7 @@ impl FuncBuilder {
         is_entry: bool,
         vreg_counter: u16,
         local_vregs: Vec<ValueWords>,
+        next_blk_pc: u32,
     ) -> Self {
         Self {
             func_id,
@@ -78,7 +80,8 @@ impl FuncBuilder {
             curr_blk: Pc::new(0),
             curr_insts: Vec::new(),
             blocks: Vec::new(),
-            next_blk_idx: 0,
+            allocated_entry: false,
+            next_blk_pc,
         }
     }
 
@@ -97,16 +100,19 @@ impl FuncBuilder {
     }
 
     pub(super) fn alloc_block(&mut self) -> Pc {
-        let pc_value = self.func_id * u32::from(PC_STRIDE) + u32::from(self.next_blk_idx);
+        if !self.allocated_entry {
+            self.allocated_entry = true;
+            return Pc::new(self.func_id as u16);
+        }
+        let pc_value = self.next_blk_pc;
         assert!(
             pc_value <= u32::from(u16::MAX),
             "function {} ran out of block PCs (block {} would exceed u16 range)",
             self.func_id,
-            self.next_blk_idx,
+            pc_value,
         );
-        let pc = Pc::new(pc_value as u16);
-        self.next_blk_idx += 1;
-        pc
+        self.next_blk_pc += 1;
+        Pc::new(pc_value as u16)
     }
 
     pub(super) fn switch_to(&mut self, pc: Pc) {

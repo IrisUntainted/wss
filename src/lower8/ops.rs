@@ -15,17 +15,17 @@ pub(super) fn mem_access_width_bytes(size: u8, op_name: &str) -> anyhow::Result<
     }
 }
 
-pub(super) fn lower_mem_base(offset: u32, access_bytes: u16, op_name: &str) -> anyhow::Result<u16> {
-    let max_base = (u16::MAX as u32) - ((access_bytes as u32) - 1);
+pub(super) fn lower_mem_base(offset: u32, access_bytes: u16, op_name: &str) -> anyhow::Result<u32> {
+    let max_base = crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES - u32::from(access_bytes);
     anyhow::ensure!(
         offset <= max_base,
-        "{} offset {:#x} exceeds 16-bit address space for {}-byte access (max {:#x})",
+        "{} offset {:#x} exceeds addressable memory space for {}-byte access (max {:#x})",
         op_name,
         offset,
         access_bytes,
         max_base
     );
-    Ok(offset as u16)
+    Ok(offset)
 }
 
 pub(super) fn lower_load_fill_byte(b: &mut FuncBuilder, sign_src: Val8, signed: bool) -> Val8 {
@@ -56,7 +56,7 @@ pub(super) fn lower_inst(
     if lower_numeric_inst(b, ctx, inst, iref)? {
         return Ok(());
     }
-    if lower_memory_inst(b, inst, iref)? {
+    if lower_memory_inst(b, ctx, inst, iref)? {
         return Ok(());
     }
     if lower_call_io_inst(b, ctx, inst, iref, live_after, live_locals_after)? {
@@ -327,13 +327,13 @@ fn lower_numeric_inst(
     Ok(true)
 }
 
-fn load_mem_bytes(b: &mut FuncBuilder, base: u16, addr: Addr, n: usize) -> Vec<Val8> {
+fn load_mem_bytes(b: &mut FuncBuilder, base: u32, addr: Addr, n: usize) -> Vec<Val8> {
     let regs: Vec<Val8> = (0..n).map(|_| b.alloc_reg()).collect();
     for (i, &dst) in regs.iter().enumerate() {
         b.emit(Inst8::with_dst(
             dst,
             Inst8Kind::LoadMem {
-                base: base + (i as u16 & !1),
+                base: base + (i as u32 & !1),
                 addr,
                 lane: (i & 1) as u8,
             },
@@ -342,12 +342,24 @@ fn load_mem_bytes(b: &mut FuncBuilder, base: u16, addr: Addr, n: usize) -> Vec<V
     regs
 }
 
-fn load_mem_word(b: &mut FuncBuilder, base: u16, addr: Addr) -> Word {
+fn load_mem_word(b: &mut FuncBuilder, base: u32, addr: Addr) -> Word {
     let r = load_mem_bytes(b, base, addr, 4);
     Word::new(r[0], r[1], r[2], r[3])
 }
 
-fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::Result<bool> {
+fn lower_memory_inst(
+    b: &mut FuncBuilder,
+    ctx: &Lower8Context<'_>,
+    inst: &Inst,
+    iref: IrNode,
+) -> anyhow::Result<bool> {
+    let to_addr = |w: Word| {
+        if ctx.memory_end > 65536 {
+            w.lo24()
+        } else {
+            w.lo16()
+        }
+    };
     match inst {
         Inst::Load {
             ty,
@@ -358,7 +370,7 @@ fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::
         } => {
             let width = mem_access_width_bytes(*size, "load")?;
             let base = lower_mem_base(*offset, width, "load")?;
-            let a = b.get_word(*addr).lo16();
+            let a = to_addr(b.get_word(*addr));
             let is_i64 = *ty == wasmparser::ValType::I64;
             let value = match (is_i64, width) {
                 (true, 8) => {
@@ -401,7 +413,7 @@ fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::
         } => {
             let width = mem_access_width_bytes(*size, "store")?;
             let base = lower_mem_base(*offset, width, "store")?;
-            let a = b.get_word(*addr).lo16();
+            let a = to_addr(b.get_word(*addr));
             let val_value = b.get_value(*val);
             let mut bytes = val_value.lo.bytes().to_vec();
             if *ty == wasmparser::ValType::I64 && width >= 8 {
@@ -410,7 +422,7 @@ fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::
             }
             for (i, &val) in bytes.iter().take(usize::from(width)).enumerate() {
                 b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base + (i as u16 & !1),
+                    base: base + (i as u32 & !1),
                     addr: a,
                     lane: (i & 1) as u8,
                     val,
@@ -442,6 +454,11 @@ fn lower_call_io_inst(
         }
         Inst::Random => {
             let dst = b.emit_word_lanes(|lane| Inst8Kind::RandomByte { lane });
+            b.set_word(iref, dst);
+        }
+        Inst::RomRead(idx_ref) => {
+            let idx = b.get_word(*idx_ref).lo24();
+            let dst = b.emit_word_lanes(|lane| Inst8Kind::RomReadByte { idx, lane });
             b.set_word(iref, dst);
         }
         Inst::Call {

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, bail};
@@ -5,6 +6,7 @@ use anyhow::{Context, bail};
 use crate::ir8::{BasicBlock8, Inst8Kind, Ir8Program, Pc, Terminator8, VREG_START, Val8, Word};
 
 type FuncId = usize;
+#[allow(dead_code)]
 type GroupId = u16;
 
 #[derive(Clone, Debug, Default)]
@@ -43,12 +45,26 @@ impl OwnerInfo {
 }
 
 pub fn regalloc(ir8: Ir8Program, max_phys_regs: u16) -> anyhow::Result<Ir8Program> {
+    regalloc_with_config(ir8, max_phys_regs, false)
+}
+
+pub fn regalloc_with_config(
+    ir8: Ir8Program,
+    max_phys_regs: u16,
+    fast_pc: bool,
+) -> anyhow::Result<Ir8Program> {
     if max_phys_regs < VREG_START {
         bail!(
             "max physical register limit must be >= reserved register count ({}), got {}",
             VREG_START,
             max_phys_regs
         );
+    }
+    if fast_pc {
+        // In fast-pc mode, intra-cycle ALU DAG chaining packs dependent ops in
+        // source order via `--t*` temps, so pre-reordering by `schedule_block_ops`
+        // only inflates live register pressure.
+        return regalloc_with(ir8, max_phys_regs, false);
     }
     // Allocating in scheduled order raises register pressure (values are
     // computed earlier); past the limit, fall back to the original order.
@@ -82,14 +98,6 @@ fn regalloc_with(
     max_phys_regs: u16,
     scheduled_order: bool,
 ) -> anyhow::Result<Ir8Program> {
-    // Allocate in the order of each block's ideal schedule, computed on
-    // virtual registers. In source order, a value is often dead before the
-    // next independent one is computed, so both get the same register: a
-    // false dependency the final schedule (after allocation) must respect,
-    // serializing work it could otherwise issue in one cycle. In scheduled
-    // order those values are live together and get distinct registers.
-    // Registers are cheap next to cycles: one costs a declaration per
-    // recalc, a cycle a recalc of every declaration.
     if scheduled_order {
         for bb in ir8.func_blocks.iter_mut().flatten() {
             bb.insts = crate::schedule::schedule_block_ops(&bb.insts).concat();
@@ -97,9 +105,9 @@ fn regalloc_with(
     }
 
     let owners = build_owner_info(&ir8)?;
-    let referenced_groups = collect_referenced_groups(&ir8, &owners)?;
+    let referenced_vregs = collect_referenced_vregs(&ir8, &owners)?;
 
-    let mut allocations: Vec<HashMap<GroupId, u16>> = vec![HashMap::new(); ir8.func_blocks.len()];
+    let mut allocations: Vec<HashMap<u16, u16>> = vec![HashMap::new(); ir8.func_blocks.len()];
     let mut per_func_max_phys: Vec<u16> = vec![0; ir8.func_blocks.len()];
 
     for (func_id, blocks) in ir8.func_blocks.iter().enumerate() {
@@ -108,38 +116,269 @@ fn regalloc_with(
         }
 
         let live_infos = liveness(blocks, func_id, &owners);
-        let build = build_intervals(blocks, &live_infos, func_id, &owners);
-        debug_assert_eq!(build.block_ranges.len(), blocks.len());
-
-        let mut grouped = group_intervals(&build.intervals);
-        for &group in &referenced_groups[func_id] {
-            grouped
-                .entry(group)
-                .or_insert(Interval { start: 0, end: 0 });
-        }
-
-        let copy_partners = collect_copy_partners(blocks, func_id, &owners);
-        let alloc = linear_scan(grouped, &copy_partners);
-        per_func_max_phys[func_id] = alloc.max_phys_group;
-        allocations[func_id] = alloc.group_to_phys;
+        let (vreg_to_phys, max_phys) = graph_color_vregs(
+            blocks,
+            &live_infos,
+            func_id,
+            &owners,
+            &referenced_vregs[func_id],
+        );
+        per_func_max_phys[func_id] = max_phys;
+        allocations[func_id] = vreg_to_phys;
     }
 
     // Calls execute callee code on the same register file. To keep caller
     // values (including non-local temporaries) stable across calls, assign
-    // each function a disjoint physical register-group bank.
-    let mut func_group_offsets = vec![0u16; ir8.func_blocks.len()];
-    let mut next_group_base = 0u16;
-    for (func_id, max_group) in per_func_max_phys.iter().copied().enumerate() {
-        func_group_offsets[func_id] = next_group_base;
-        next_group_base = next_group_base.saturating_add(max_group);
+    // each function a disjoint physical register bank.
+    let mut func_reg_offsets = vec![0u16; ir8.func_blocks.len()];
+    let mut next_reg_base = 0u16;
+    for (func_id, max_reg) in per_func_max_phys.iter().copied().enumerate() {
+        func_reg_offsets[func_id] = next_reg_base;
+        next_reg_base = next_reg_base.saturating_add(max_reg);
     }
 
-    rewrite_vregs(&mut ir8, &owners, &allocations, &func_group_offsets)?;
+    rewrite_vregs_direct(&mut ir8, &owners, &allocations, &func_reg_offsets)?;
     dce_self_copies(&mut ir8);
     compact_physical_vregs(&mut ir8, max_phys_regs)?;
     ir8.cycles.clear();
 
     Ok(ir8)
+}
+
+fn collect_referenced_vregs(
+    ir8: &Ir8Program,
+    owners: &OwnerInfo,
+) -> anyhow::Result<Vec<HashSet<u16>>> {
+    let mut referenced = vec![HashSet::new(); ir8.func_blocks.len()];
+    for (func_id, blocks) in ir8.func_blocks.iter().enumerate() {
+        for_each_block_reg(blocks, |reg| {
+            if belongs_to_func(reg, func_id, owners) {
+                referenced[func_id].insert(reg.expect_vreg());
+            }
+            Ok(())
+        })?;
+    }
+    Ok(referenced)
+}
+
+/// Exact CFG interference-graph coloring on individual 8-bit virtual registers.
+///
+/// Builds interference edges via backward liveness within each basic block
+/// (two vregs interfere only if one is live at the definition of the other, or
+/// both are live-in at function entry — never across disjoint `switch` arms),
+/// then colors largest-degree-first with copy-coalescing preference.
+fn graph_color_vregs(
+    blocks: &[BasicBlock8],
+    live_infos: &[LiveInfo],
+    func_id: FuncId,
+    owners: &OwnerInfo,
+    referenced: &HashSet<u16>,
+) -> (HashMap<u16, u16>, u16) {
+    let mut all_vregs: Vec<u16> = referenced.iter().copied().collect();
+    for info in live_infos {
+        for &r in info.live_in.iter().chain(info.live_out.iter()) {
+            if belongs_to_func(r, func_id, owners) {
+                all_vregs.push(r.expect_vreg());
+            }
+        }
+    }
+    all_vregs.sort_unstable();
+    all_vregs.dedup();
+    let n = all_vregs.len();
+    if n == 0 {
+        return (HashMap::new(), 0);
+    }
+
+    let vreg_to_idx: HashMap<u16, usize> = all_vregs
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i))
+        .collect();
+
+    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    let mut copy_partners: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    let add_edge = |adj: &mut [HashSet<usize>], a: usize, b: usize| {
+        if a != b {
+            adj[a].insert(b);
+            adj[b].insert(a);
+        }
+    };
+
+    // Function-entry live-in values (e.g. parameters) mutually interfere.
+    if let Some(entry_live) = live_infos.first() {
+        let entry_idxs: Vec<usize> = entry_live
+            .live_in
+            .iter()
+            .filter(|&&r| belongs_to_func(r, func_id, owners))
+            .filter_map(|r| vreg_to_idx.get(&r.expect_vreg()).copied())
+            .collect();
+        for i in 0..entry_idxs.len() {
+            for j in (i + 1)..entry_idxs.len() {
+                add_edge(&mut adj, entry_idxs[i], entry_idxs[j]);
+            }
+        }
+    }
+
+    for (blk_idx, block) in blocks.iter().enumerate() {
+        let mut live: HashSet<usize> = live_infos[blk_idx]
+            .live_out
+            .iter()
+            .filter(|&&r| belongs_to_func(r, func_id, owners))
+            .filter_map(|r| vreg_to_idx.get(&r.expect_vreg()).copied())
+            .collect();
+
+        // Terminator defs interfere with live_out and with each other.
+        let term_defs: Vec<usize> = block
+            .terminator
+            .defs()
+            .into_iter()
+            .filter(|&r| belongs_to_func(r, func_id, owners))
+            .filter_map(|r| vreg_to_idx.get(&r.expect_vreg()).copied())
+            .collect();
+        for &d in &term_defs {
+            for &l in &live {
+                add_edge(&mut adj, d, l);
+            }
+        }
+        for i in 0..term_defs.len() {
+            for j in (i + 1)..term_defs.len() {
+                add_edge(&mut adj, term_defs[i], term_defs[j]);
+            }
+        }
+        for d in term_defs {
+            live.remove(&d);
+        }
+        for u in block.terminator.uses() {
+            if belongs_to_func(u, func_id, owners)
+                && let Some(&ui) = vreg_to_idx.get(&u.expect_vreg())
+            {
+                live.insert(ui);
+            }
+        }
+
+        // Backward walk over instructions.
+        for inst in block.insts.iter().rev() {
+            let copy_src = match inst.kind {
+                Inst8Kind::Copy(src) if belongs_to_func(src, func_id, owners) => {
+                    vreg_to_idx.get(&src.expect_vreg()).copied()
+                }
+                _ => None,
+            };
+            let inst_defs: Vec<usize> = inst
+                .defs()
+                .into_iter()
+                .filter(|&r| belongs_to_func(r, func_id, owners))
+                .filter_map(|r| vreg_to_idx.get(&r.expect_vreg()).copied())
+                .collect();
+            for &d in &inst_defs {
+                if let Some(s) = copy_src
+                    && d != s
+                {
+                    copy_partners[d].push(s);
+                    copy_partners[s].push(d);
+                }
+                for &l in &live {
+                    if Some(l) != copy_src {
+                        add_edge(&mut adj, d, l);
+                    }
+                }
+            }
+            for d in inst_defs {
+                live.remove(&d);
+            }
+            for u in inst.uses() {
+                if belongs_to_func(u, func_id, owners)
+                    && let Some(&ui) = vreg_to_idx.get(&u.expect_vreg())
+                {
+                    live.insert(ui);
+                }
+            }
+        }
+    }
+
+    // Largest-degree-first greedy coloring with copy-coalescing preference.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| adj[b].len().cmp(&adj[a].len()).then_with(|| a.cmp(&b)));
+
+    let mut colors: Vec<Option<u16>> = vec![None; n];
+    let mut max_color: u16 = 0;
+    let mut neighbor_used: Vec<u32> = Vec::new();
+    let mut stamp: u32 = 0;
+
+    for u in order {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            neighbor_used.fill(0);
+            stamp = 1;
+        }
+        for &v in &adj[u] {
+            if let Some(c) = colors[v] {
+                let ci = c as usize;
+                if ci >= neighbor_used.len() {
+                    neighbor_used.resize(ci + 1, 0);
+                }
+                neighbor_used[ci] = stamp;
+            }
+        }
+
+        // Prefer a copy partner's color if free.
+        let mut chosen = None;
+        for &p in &copy_partners[u] {
+            if let Some(c) = colors[p] {
+                let ci = c as usize;
+                if ci >= neighbor_used.len() || neighbor_used[ci] != stamp {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+        }
+
+        let color = chosen.unwrap_or_else(|| {
+            let mut c = 0u16;
+            while (c as usize) < neighbor_used.len() && neighbor_used[c as usize] == stamp {
+                c += 1;
+            }
+            c
+        });
+
+        colors[u] = Some(color);
+        max_color = max_color.max(color + 1);
+    }
+
+    let mut vreg_to_phys = HashMap::with_capacity(n);
+    for (i, &v) in all_vregs.iter().enumerate() {
+        vreg_to_phys.insert(v, colors[i].unwrap());
+    }
+    (vreg_to_phys, max_color)
+}
+
+fn rewrite_vregs_direct(
+    prog: &mut Ir8Program,
+    owners: &OwnerInfo,
+    allocations: &[HashMap<u16, u16>],
+    func_reg_offsets: &[u16],
+) -> anyhow::Result<()> {
+    remap_program_vregs(prog, &mut |v| {
+        let Val8::VReg(idx) = v else {
+            return Ok(v);
+        };
+        if idx < VREG_START {
+            return Ok(v);
+        }
+        let owner = *owners
+            .owner_by_vreg
+            .get(&v)
+            .with_context(|| format!("virtual register v{} has no owning function", idx))?;
+        let local_phys = *allocations[owner]
+            .get(&idx)
+            .with_context(|| format!("missing allocation for vreg {} in func {}", idx, owner))?;
+        let phys = VREG_START
+            .checked_add(func_reg_offsets[owner])
+            .and_then(|base| base.checked_add(local_phys))
+            .with_context(|| format!("physical register overflow mapping v{}", idx))?;
+        Ok(Val8::VReg(phys))
+    })
 }
 
 fn for_each_block_reg(
@@ -738,13 +977,17 @@ fn map_inst_kind_vals(
             map_word_vals(rhs, f)?;
         }
         Inst8Kind::BoolAnd(op) | Inst8Kind::BoolOr(op) => *op = op.try_map_vals(&mut *f)?,
-        Inst8Kind::LoadMem { addr, .. } | Inst8Kind::MemInc32 { addr, .. } => {
+        Inst8Kind::LoadMem { addr, .. }
+        | Inst8Kind::MemInc32 { addr, .. }
+        | Inst8Kind::RomReadByte { idx: addr, .. } => {
             addr.lo = f(addr.lo)?;
             addr.hi = f(addr.hi)?;
+            addr.b2 = f(addr.b2)?;
         }
         Inst8Kind::StoreMem { addr, val, .. } => {
             addr.lo = f(addr.lo)?;
             addr.hi = f(addr.hi)?;
+            addr.b2 = f(addr.b2)?;
             *val = f(*val)?;
         }
         Inst8Kind::Getchar { .. }

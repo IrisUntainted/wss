@@ -90,7 +90,12 @@ const MAX_OPT_RUN_ITERS: usize = 128;
 const MAX_COPY_ELIM_FUNC_ITERS: usize = 64;
 const PREFERRED_COPY_DST_LIMIT: u16 = VREG_START + 4;
 
+#[cfg(test)]
 pub fn run(prog: &mut Ir8Program) {
+    run_with_config(prog, false);
+}
+
+pub fn run_with_config(prog: &mut Ir8Program, js_memory: bool) {
     let mut seen_states: HashSet<u64> = HashSet::new();
     for _ in 0..MAX_OPT_RUN_ITERS {
         let state_sig = program_state_sig(prog);
@@ -118,7 +123,9 @@ pub fn run(prog: &mut Ir8Program) {
     unroll_printf_loop(prog);
     // After the fixpoint: its memory passes (forwarding, dead stores) only
     // model `LoadMem` / `StoreMem`, not the fused increment.
-    fuse_mem_inc(prog);
+    if !js_memory {
+        fuse_mem_inc(prog);
+    }
     drop_initial_stores(prog);
 }
 
@@ -299,12 +306,12 @@ fn run_block_pass(prog: &mut Ir8Program, pass: fn(&mut BasicBlock8) -> bool) -> 
     changed
 }
 
-fn mem_byte_offset(base: u16, lane: u8) -> u32 {
-    u32::from(base) + u32::from(lane)
+fn mem_byte_offset(base: u32, lane: u8) -> u32 {
+    base + u32::from(lane)
 }
 
 fn addr_uses_reg(addr: Addr, reg: Val8) -> bool {
-    reg == addr.lo || reg == addr.hi
+    reg == addr.lo || reg == addr.hi || reg == addr.b2
 }
 
 fn eliminate_global_copies(blocks: &mut [BasicBlock8]) -> bool {
@@ -605,7 +612,7 @@ fn unroll_printf_loop(prog: &mut Ir8Program) -> bool {
 
 struct PrintLoopShape {
     load_idx: usize,
-    load_base: u16,
+    load_base: u32,
     load_addr: Addr,
     load_dst: Val8,
     alias_dsts: Vec<Val8>,
@@ -657,7 +664,7 @@ fn analyze_print_loop(bb: &BasicBlock8) -> Option<PrintLoopShape> {
     }
 
     let mut putchar_entries: Vec<PutcharEntry> = Vec::new();
-    let mut load_info: Option<(usize, u16, Addr, Val8)> = None;
+    let mut load_info: Option<(usize, u32, Addr, Val8)> = None;
     let mut alias_load_idxs: Vec<usize> = Vec::new();
     let mut adds_plus1: Vec<(usize, u8, Word, Val8)> = Vec::new();
 
@@ -764,7 +771,10 @@ fn analyze_print_loop(bb: &BasicBlock8) -> Option<PrintLoopShape> {
             false
         }
     };
-    if !depends_on_counter(load_addr.lo) && !depends_on_counter(load_addr.hi) {
+    if !depends_on_counter(load_addr.lo)
+        && !depends_on_counter(load_addr.hi)
+        && !depends_on_counter(load_addr.b2)
+    {
         return None;
     }
 
@@ -1002,7 +1012,7 @@ fn rewrite_print_loop(
                 new_insts.push(Inst8::with_dst(
                     dst,
                     Inst8Kind::LoadMem {
-                        base: shape.load_base + off as u16,
+                        base: shape.load_base + off as u32,
                         addr: shape.load_addr,
                         lane: 0,
                     },

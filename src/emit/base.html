@@ -5,12 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Program</title>
 <style>
-body { margin: 0; background: #f5f5f5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+body { margin: 0; background: #f5f5f5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 100vh; }
 .terminal { display: flex; flex-direction: column; gap: 12px; width: min(980px, calc(100vw - 24px)); }
 .screen { background: #fff; color: #222; font-size: clamp(0.85rem, 2vw, 1.05rem); line-height: 1.35; padding: 1rem; border-radius: 8px; border: 1px solid #ddd; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05); height: 15lh; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; }
 .screen::before { content: ""; display: block; flex: 1 0 auto; }
 /*__WSS_KEEP_KB_CSS_START__*/
-.kb { background: #fff; padding: 10px; border-radius: 8px; border: 1px solid #ddd; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05); display: flex; flex-direction: column; gap: 6px; position: relative; }
+.kb { width: min(980px, calc(100vw - 24px)); box-sizing: border-box; background: #fff; padding: 10px; border-radius: 8px; border: 1px solid #ddd; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05); display: flex; flex-direction: column; gap: 6px; position: relative; }
 .row { display: flex; gap: 6px; }
 .key { flex: 1; min-width: 0; padding: 8px 0; appearance: none; background: #f5f5f5; color: #222; font-family: inherit; font-size: clamp(0.68rem, 1.4vw, 0.85rem); font-weight: 600; text-align: center; border: 1px solid #ddd; border-radius: 6px; cursor: pointer; user-select: none; touch-action: none; }
 .key:hover { background: #eee; }
@@ -143,6 +143,7 @@ body { animation: rng-roll-0 257ms steps(256, jump-end) infinite, rng-roll-1 263
     display: flex;
     flex-direction: column;
     align-items: center;
+    gap: 12px;
 }
 @keyframes anim-play {
     0% { --clk: 0 }
@@ -153,10 +154,17 @@ body { animation: rng-roll-0 257ms steps(256, jump-end) infinite, rng-roll-1 263
 .terminal {
     animation: store 1ms infinite, execute 1ms infinite;
     animation-play-state: paused, paused;
+    /*__WSS_KEEP_CONTAINER_CLK_CSS_START__*/
     @container style(--clk: 1) { animation-play-state: running, paused }
     @container style(--clk: 3) { animation-play-state: paused, running }
+    /*__WSS_KEEP_CONTAINER_CLK_CSS_END__*/
 /*__WSS_LOGIC__*/
 }
+/*__WSS_KEEP_FAST_PC_CSS_START__*/
+.c1 > .terminal { animation-play-state: running, paused; }
+.c3 > .terminal { animation-play-state: paused, running; }
+/*__WSS_KEEP_FAST_PC_CSS_END__*/
+/*__WSS_PC_RULES__*/
 /*__WSS_KEEP_KB_INPUT_CSS_START__*/
 .clk:has(.kb .key[data-key="96"]:hover:active):not(:has(.shift-state:checked)) { --kb: 96; } .clk:has(.kb .key[data-key="96"]:hover:active):has(.shift-state:checked) { --kb: 126; }
 .clk:has(.kb .key[data-key="49"]:hover:active):not(:has(.shift-state:checked)) { --kb: 49; } .clk:has(.kb .key[data-key="49"]:hover:active):has(.shift-state:checked) { --kb: 33; }
@@ -224,7 +232,9 @@ body { animation: rng-roll-0 257ms steps(256, jump-end) infinite, rng-roll-1 263
 /*__WSS_KEEP_FN_EQ_START__*/
 @function --eq(--a <number>, --b <number>) returns <integer> { result: calc(1 - abs(sign(round(down, calc(var(--a) - var(--b)))))); }
 /*__WSS_KEEP_FN_EQ_END__*/
+/*__WSS_KEEP_FN_EQ1_START__*/
 @function --eq1(--a <number>) returns <integer> { result: if(style(--a: 1): 1; else: 0); }
+/*__WSS_KEEP_FN_EQ1_END__*/
 /*__WSS_KEEP_FN_NE_START__*/
 @function --ne(--a <number>, --b <number>) returns <integer> { result: abs(sign(calc(var(--a) - var(--b)))); }
 /*__WSS_KEEP_FN_NE_END__*/
@@ -261,19 +271,8 @@ The required CSS features are not supported by your browser.<br>
 Please try an up-to-date Chromium-based browser.
 </div>
 <div class="clk" tabindex="0" style="outline: none;">
-<div class="terminal">
+<div class="terminal"/*__WSS_TERMINAL_ID__*/>
 <div class="screen"></div>
-<!--__WSS_KEEP_KB_HTML_START__-->
-<div class="kb">
-    <input type="checkbox" id="shift-toggle" class="shift-state">
-    <div class="input-hint" aria-live="polite"></div>
-    <div class="row"><button class="key" data-key="27">Esc</button><button class="key dual" data-key="96"><span class="char">`</span><span class="shift-char">~</span></button><button class="key dual" data-key="49"><span class="char">1</span><span class="shift-char">!</span></button><button class="key dual" data-key="50"><span class="char">2</span><span class="shift-char">@</span></button><button class="key dual" data-key="51"><span class="char">3</span><span class="shift-char">#</span></button><button class="key dual" data-key="52"><span class="char">4</span><span class="shift-char">$</span></button><button class="key dual" data-key="53"><span class="char">5</span><span class="shift-char">%</span></button><button class="key dual" data-key="54"><span class="char">6</span><span class="shift-char">^</span></button><button class="key dual" data-key="55"><span class="char">7</span><span class="shift-char">&amp;</span></button><button class="key dual" data-key="56"><span class="char">8</span><span class="shift-char">*</span></button><button class="key dual" data-key="57"><span class="char">9</span><span class="shift-char">(</span></button><button class="key dual" data-key="48"><span class="char">0</span><span class="shift-char">)</span></button><button class="key dual" data-key="45"><span class="char">-</span><span class="shift-char">_</span></button><button class="key dual" data-key="61"><span class="char">=</span><span class="shift-char">+</span></button><button class="key wide" data-key="8">Bksp</button></div>
-    <div class="row"><button class="key wide" data-key="9">Tab</button><button class="key dual" data-key="113"><span class="char">q</span><span class="shift-char">Q</span></button><button class="key dual" data-key="119"><span class="char">w</span><span class="shift-char">W</span></button><button class="key dual" data-key="101"><span class="char">e</span><span class="shift-char">E</span></button><button class="key dual" data-key="114"><span class="char">r</span><span class="shift-char">R</span></button><button class="key dual" data-key="116"><span class="char">t</span><span class="shift-char">T</span></button><button class="key dual" data-key="121"><span class="char">y</span><span class="shift-char">Y</span></button><button class="key dual" data-key="117"><span class="char">u</span><span class="shift-char">U</span></button><button class="key dual" data-key="105"><span class="char">i</span><span class="shift-char">I</span></button><button class="key dual" data-key="111"><span class="char">o</span><span class="shift-char">O</span></button><button class="key dual" data-key="112"><span class="char">p</span><span class="shift-char">P</span></button><button class="key dual" data-key="91"><span class="char">[</span><span class="shift-char">{</span></button><button class="key dual" data-key="93"><span class="char">]</span><span class="shift-char">}</span></button><button class="key dual" data-key="92"><span class="char">\</span><span class="shift-char">|</span></button></div>
-    <div class="row"><button class="key dual" data-key="97"><span class="char">a</span><span class="shift-char">A</span></button><button class="key dual" data-key="115"><span class="char">s</span><span class="shift-char">S</span></button><button class="key dual" data-key="100"><span class="char">d</span><span class="shift-char">D</span></button><button class="key dual" data-key="102"><span class="char">f</span><span class="shift-char">F</span></button><button class="key dual" data-key="103"><span class="char">g</span><span class="shift-char">G</span></button><button class="key dual" data-key="104"><span class="char">h</span><span class="shift-char">H</span></button><button class="key dual" data-key="106"><span class="char">j</span><span class="shift-char">J</span></button><button class="key dual" data-key="107"><span class="char">k</span><span class="shift-char">K</span></button><button class="key dual" data-key="108"><span class="char">l</span><span class="shift-char">L</span></button><button class="key dual" data-key="59"><span class="char">;</span><span class="shift-char">:</span></button><button class="key dual" data-key="39"><span class="char">'</span><span class="shift-char">"</span></button><button class="key wide" data-key="10">Enter</button></div>
-    <div class="row"><label for="shift-toggle" class="shift-label">Shift</label><button class="key dual" data-key="122"><span class="char">z</span><span class="shift-char">Z</span></button><button class="key dual" data-key="120"><span class="char">x</span><span class="shift-char">X</span></button><button class="key dual" data-key="99"><span class="char">c</span><span class="shift-char">C</span></button><button class="key dual" data-key="118"><span class="char">v</span><span class="shift-char">V</span></button><button class="key dual" data-key="98"><span class="char">b</span><span class="shift-char">B</span></button><button class="key dual" data-key="110"><span class="char">n</span><span class="shift-char">N</span></button><button class="key dual" data-key="109"><span class="char">m</span><span class="shift-char">M</span></button><button class="key dual" data-key="44"><span class="char">,</span><span class="shift-char">&lt;</span></button><button class="key dual" data-key="46"><span class="char">.</span><span class="shift-char">&gt;</span></button><button class="key dual" data-key="47"><span class="char">/</span><span class="shift-char">?</span></button></div>
-    <div class="row"><button class="key space" data-key="32">Space</button></div>
-</div>
-<!--__WSS_KEEP_KB_HTML_END__-->
 <!--__WSS_KEEP_INDS_HTML_START__-->
 <div class="inds" aria-live="off">
     <div class="ind"><span class="k">PC</span><span id="ind-pc" class="v"></span></div>
@@ -292,7 +291,29 @@ Please try an up-to-date Chromium-based browser.
 <div class="memvis-frame"><div class="memvis"></div></div>
 <!--__WSS_KEEP_MEM_VISUALIZER_HTML_END__-->
 </div>
+<!--__WSS_KEEP_KB_HTML_CSS_CLOCK_START__-->
+<div class="kb">
+    <input type="checkbox" id="shift-toggle" class="shift-state">
+    <div class="input-hint" aria-live="polite"></div>
+    <div class="row"><button class="key" data-key="27">Esc</button><button class="key dual" data-key="96"><span class="char">`</span><span class="shift-char">~</span></button><button class="key dual" data-key="49"><span class="char">1</span><span class="shift-char">!</span></button><button class="key dual" data-key="50"><span class="char">2</span><span class="shift-char">@</span></button><button class="key dual" data-key="51"><span class="char">3</span><span class="shift-char">#</span></button><button class="key dual" data-key="52"><span class="char">4</span><span class="shift-char">$</span></button><button class="key dual" data-key="53"><span class="char">5</span><span class="shift-char">%</span></button><button class="key dual" data-key="54"><span class="char">6</span><span class="shift-char">^</span></button><button class="key dual" data-key="55"><span class="char">7</span><span class="shift-char">&amp;</span></button><button class="key dual" data-key="56"><span class="char">8</span><span class="shift-char">*</span></button><button class="key dual" data-key="57"><span class="char">9</span><span class="shift-char">(</span></button><button class="key dual" data-key="48"><span class="char">0</span><span class="shift-char">)</span></button><button class="key dual" data-key="45"><span class="char">-</span><span class="shift-char">_</span></button><button class="key dual" data-key="61"><span class="char">=</span><span class="shift-char">+</span></button><button class="key wide" data-key="8">Bksp</button></div>
+    <div class="row"><button class="key wide" data-key="9">Tab</button><button class="key dual" data-key="113"><span class="char">q</span><span class="shift-char">Q</span></button><button class="key dual" data-key="119"><span class="char">w</span><span class="shift-char">W</span></button><button class="key dual" data-key="101"><span class="char">e</span><span class="shift-char">E</span></button><button class="key dual" data-key="114"><span class="char">r</span><span class="shift-char">R</span></button><button class="key dual" data-key="116"><span class="char">t</span><span class="shift-char">T</span></button><button class="key dual" data-key="121"><span class="char">y</span><span class="shift-char">Y</span></button><button class="key dual" data-key="117"><span class="char">u</span><span class="shift-char">U</span></button><button class="key dual" data-key="105"><span class="char">i</span><span class="shift-char">I</span></button><button class="key dual" data-key="111"><span class="char">o</span><span class="shift-char">O</span></button><button class="key dual" data-key="112"><span class="char">p</span><span class="shift-char">P</span></button><button class="key dual" data-key="91"><span class="char">[</span><span class="shift-char">{</span></button><button class="key dual" data-key="93"><span class="char">]</span><span class="shift-char">}</span></button><button class="key dual" data-key="92"><span class="char">\</span><span class="shift-char">|</span></button></div>
+    <div class="row"><button class="key dual" data-key="97"><span class="char">a</span><span class="shift-char">A</span></button><button class="key dual" data-key="115"><span class="char">s</span><span class="shift-char">S</span></button><button class="key dual" data-key="100"><span class="char">d</span><span class="shift-char">D</span></button><button class="key dual" data-key="102"><span class="char">f</span><span class="shift-char">F</span></button><button class="key dual" data-key="103"><span class="char">g</span><span class="shift-char">G</span></button><button class="key dual" data-key="104"><span class="char">h</span><span class="shift-char">H</span></button><button class="key dual" data-key="106"><span class="char">j</span><span class="shift-char">J</span></button><button class="key dual" data-key="107"><span class="char">k</span><span class="shift-char">K</span></button><button class="key dual" data-key="108"><span class="char">l</span><span class="shift-char">L</span></button><button class="key dual" data-key="59"><span class="char">;</span><span class="shift-char">:</span></button><button class="key dual" data-key="39"><span class="char">'</span><span class="shift-char">"</span></button><button class="key wide" data-key="10">Enter</button></div>
+    <div class="row"><label for="shift-toggle" class="shift-label">Shift</label><button class="key dual" data-key="122"><span class="char">z</span><span class="shift-char">Z</span></button><button class="key dual" data-key="120"><span class="char">x</span><span class="shift-char">X</span></button><button class="key dual" data-key="99"><span class="char">c</span><span class="shift-char">C</span></button><button class="key dual" data-key="118"><span class="char">v</span><span class="shift-char">V</span></button><button class="key dual" data-key="98"><span class="char">b</span><span class="shift-char">B</span></button><button class="key dual" data-key="110"><span class="char">n</span><span class="shift-char">N</span></button><button class="key dual" data-key="109"><span class="char">m</span><span class="shift-char">M</span></button><button class="key dual" data-key="44"><span class="char">,</span><span class="shift-char">&lt;</span></button><button class="key dual" data-key="46"><span class="char">.</span><span class="shift-char">&gt;</span></button><button class="key dual" data-key="47"><span class="char">/</span><span class="shift-char">?</span></button></div>
+    <div class="row"><button class="key space" data-key="32">Space</button></div>
 </div>
+<!--__WSS_KEEP_KB_HTML_CSS_CLOCK_END__-->
+</div>
+<!--__WSS_KEEP_KB_HTML_JS_CLOCK_START__-->
+<div class="kb">
+    <input type="checkbox" id="shift-toggle" class="shift-state">
+    <div class="input-hint" aria-live="polite"></div>
+    <div class="row"><button class="key" data-key="27">Esc</button><button class="key dual" data-key="96"><span class="char">`</span><span class="shift-char">~</span></button><button class="key dual" data-key="49"><span class="char">1</span><span class="shift-char">!</span></button><button class="key dual" data-key="50"><span class="char">2</span><span class="shift-char">@</span></button><button class="key dual" data-key="51"><span class="char">3</span><span class="shift-char">#</span></button><button class="key dual" data-key="52"><span class="char">4</span><span class="shift-char">$</span></button><button class="key dual" data-key="53"><span class="char">5</span><span class="shift-char">%</span></button><button class="key dual" data-key="54"><span class="char">6</span><span class="shift-char">^</span></button><button class="key dual" data-key="55"><span class="char">7</span><span class="shift-char">&amp;</span></button><button class="key dual" data-key="56"><span class="char">8</span><span class="shift-char">*</span></button><button class="key dual" data-key="57"><span class="char">9</span><span class="shift-char">(</span></button><button class="key dual" data-key="48"><span class="char">0</span><span class="shift-char">)</span></button><button class="key dual" data-key="45"><span class="char">-</span><span class="shift-char">_</span></button><button class="key dual" data-key="61"><span class="char">=</span><span class="shift-char">+</span></button><button class="key wide" data-key="8">Bksp</button></div>
+    <div class="row"><button class="key wide" data-key="9">Tab</button><button class="key dual" data-key="113"><span class="char">q</span><span class="shift-char">Q</span></button><button class="key dual" data-key="119"><span class="char">w</span><span class="shift-char">W</span></button><button class="key dual" data-key="101"><span class="char">e</span><span class="shift-char">E</span></button><button class="key dual" data-key="114"><span class="char">r</span><span class="shift-char">R</span></button><button class="key dual" data-key="116"><span class="char">t</span><span class="shift-char">T</span></button><button class="key dual" data-key="121"><span class="char">y</span><span class="shift-char">Y</span></button><button class="key dual" data-key="117"><span class="char">u</span><span class="shift-char">U</span></button><button class="key dual" data-key="105"><span class="char">i</span><span class="shift-char">I</span></button><button class="key dual" data-key="111"><span class="char">o</span><span class="shift-char">O</span></button><button class="key dual" data-key="112"><span class="char">p</span><span class="shift-char">P</span></button><button class="key dual" data-key="91"><span class="char">[</span><span class="shift-char">{</span></button><button class="key dual" data-key="93"><span class="char">]</span><span class="shift-char">}</span></button><button class="key dual" data-key="92"><span class="char">\</span><span class="shift-char">|</span></button></div>
+    <div class="row"><button class="key dual" data-key="97"><span class="char">a</span><span class="shift-char">A</span></button><button class="key dual" data-key="115"><span class="char">s</span><span class="shift-char">S</span></button><button class="key dual" data-key="100"><span class="char">d</span><span class="shift-char">D</span></button><button class="key dual" data-key="102"><span class="char">f</span><span class="shift-char">F</span></button><button class="key dual" data-key="103"><span class="char">g</span><span class="shift-char">G</span></button><button class="key dual" data-key="104"><span class="char">h</span><span class="shift-char">H</span></button><button class="key dual" data-key="106"><span class="char">j</span><span class="shift-char">J</span></button><button class="key dual" data-key="107"><span class="char">k</span><span class="shift-char">K</span></button><button class="key dual" data-key="108"><span class="char">l</span><span class="shift-char">L</span></button><button class="key dual" data-key="59"><span class="char">;</span><span class="shift-char">:</span></button><button class="key dual" data-key="39"><span class="char">'</span><span class="shift-char">"</span></button><button class="key wide" data-key="10">Enter</button></div>
+    <div class="row"><label for="shift-toggle" class="shift-label">Shift</label><button class="key dual" data-key="122"><span class="char">z</span><span class="shift-char">Z</span></button><button class="key dual" data-key="120"><span class="char">x</span><span class="shift-char">X</span></button><button class="key dual" data-key="99"><span class="char">c</span><span class="shift-char">C</span></button><button class="key dual" data-key="118"><span class="char">v</span><span class="shift-char">V</span></button><button class="key dual" data-key="98"><span class="char">b</span><span class="shift-char">B</span></button><button class="key dual" data-key="110"><span class="char">n</span><span class="shift-char">N</span></button><button class="key dual" data-key="109"><span class="char">m</span><span class="shift-char">M</span></button><button class="key dual" data-key="44"><span class="char">,</span><span class="shift-char">&lt;</span></button><button class="key dual" data-key="46"><span class="char">.</span><span class="shift-char">&gt;</span></button><button class="key dual" data-key="47"><span class="char">/</span><span class="shift-char">?</span></button></div>
+    <div class="row"><button class="key space" data-key="32">Space</button></div>
+</div>
+<!--__WSS_KEEP_KB_HTML_JS_CLOCK_END__-->
 <!--__WSS_KEEP_JS_CLOCK_RUNTIME_START__-->
 <script>
 (() => {
@@ -613,17 +634,84 @@ Please try an up-to-date Chromium-based browser.
     }
     /*__WSS_KEEP_JS_COPROCESSOR_RUNTIME_END__*/
 
+    /*__WSS_KEEP_JS_MEMORY_RUNTIME_START__*/
+    const jsMem = new Uint8Array(/*__WSS_JS_MEM_SIZE__*/);
+    (() => {
+        const b64 = "/*__WSS_JS_MEM_INIT_B64__*/";
+        if (!b64) return;
+        const bin = atob(b64);
+        const len = Math.min(bin.length, jsMem.length);
+        for (let i = 0; i < len; i++) {
+            jsMem[i] = bin.charCodeAt(i);
+        }
+    })();
+
+    function serviceJsMemoryLoads(style) {
+        const n = readIntStyle(style, "--jml_n", 0);
+        for (let s = 0; s < n; s++) {
+            const addr = readIntStyle(style, `--jmla${s}`, -1);
+            const val = addr >= 0 && addr < jsMem.length ? jsMem[addr] : 0;
+            terminalEl.style.setProperty(`--jmlv${s}`, String(val), "important");
+        }
+    }
+
+    function commitJsMemoryStores(style) {
+        const n = readIntStyle(style, "--jms_n", 0);
+        for (let s = 0; s < n; s++) {
+            const addr = readIntStyle(style, `--jmsa${s}`, -1);
+            if (addr >= 0 && addr < jsMem.length) {
+                jsMem[addr] = readIntStyle(style, `--jmsv${s}`, 0) & 255;
+            }
+        }
+    }
+    /*__WSS_KEEP_JS_MEMORY_RUNTIME_END__*/
+
+    /*__WSS_KEEP_FAST_PC_RUNTIME_START__*/
+    let curPcId = /*__WSS_ENTRY_PC__*/;
+    const p2Pcs = new Set([/*__WSS_P2_PCS__*/]);
+    /*__WSS_KEEP_FAST_PC_RUNTIME_END__*/
+
     function tickSingleInstruction() {
         for (let i = 0; i < phasesPerInstruction; i++) {
             const phase = clock;
+            let hasP2 = true;
+            /*__WSS_KEEP_CONTAINER_CLK_RUNTIME_START__*/
             clkEl.style.setProperty("--clk", String(phase), "important");
+            /*__WSS_KEEP_CONTAINER_CLK_RUNTIME_END__*/
+            /*__WSS_KEEP_FAST_PC_RUNTIME_START__*/
+            if (phase === 1) {
+                terminalEl.id = "";
+            } else if (phase === 2) {
+                hasP2 = p2Pcs.has(curPcId);
+                if (hasP2) {
+                    terminalEl.id = "l" + curPcId;
+                }
+            } else if (phase === 3) {
+                terminalEl.id = "p" + curPcId;
+            }
+            clkEl.className = "clk c" + phase;
+            /*__WSS_KEEP_FAST_PC_RUNTIME_END__*/
+            clock = (clock + 1) & 3;
+            const cs = getComputedStyle(terminalEl);
+            cs.getPropertyValue("--_1pc");
+            /*__WSS_KEEP_FAST_PC_RUNTIME_START__*/
+            if (phase === 1) {
+                curPcId = readIntStyle(cs, "--_1pc", curPcId);
+            }
+            /*__WSS_KEEP_FAST_PC_RUNTIME_END__*/
             /*__WSS_KEEP_JS_COPROCESSOR_RUNTIME_START__*/
-            if (phase === 2) {
-                runCoprocessor(getComputedStyle(terminalEl));
+            if (phase === 2 && hasP2) {
+                runCoprocessor(cs);
             }
             /*__WSS_KEEP_JS_COPROCESSOR_RUNTIME_END__*/
-            clock = (clock + 1) & 3;
-            getComputedStyle(terminalEl).getPropertyValue("--_1pc");
+            /*__WSS_KEEP_JS_MEMORY_RUNTIME_START__*/
+            if (phase === 2 && hasP2) {
+                serviceJsMemoryLoads(cs);
+            }
+            if (phase === 3) {
+                commitJsMemoryStores(cs);
+            }
+            /*__WSS_KEEP_JS_MEMORY_RUNTIME_END__*/
         }
     }
 
@@ -645,9 +733,11 @@ Please try an up-to-date Chromium-based browser.
         animationPending = false;
         if (halted) return;
 
-        let instructionsThisFrame = 1;
+        let style = getComputedStyle(terminalEl);
+        let pc = readPc(style);
+
         /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_START__*/
-        instructionsThisFrame = 0;
+        let instructionsThisFrame = 0;
         if (pendingStepCount > 0) {
             instructionsThisFrame = pendingStepCount;
             pendingStepCount = 0;
@@ -657,21 +747,34 @@ Please try an up-to-date Chromium-based browser.
             instructionsThisFrame = Math.floor(speedCarry);
             speedCarry -= instructionsThisFrame;
         }
-        /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_END__*/
-
-        let style = getComputedStyle(terminalEl);
-        let pc = readPc(style);
         if (instructionsThisFrame > 0) {
             const batch = runInstructionBatch(instructionsThisFrame);
             style = batch.style;
             pc = batch.pc;
             halted = batch.halted;
-            /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_START__*/
             // Sticky key is consumed once per step batch so the next batch
             // doesn't accidentally re-deliver the same character.
             if (debugStickyKey != null) setStickyKey(null);
-            /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_END__*/
         }
+        /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_END__*/
+        /*__WSS_KEEP_JS_CLOCK_FAST_BATCH_START__*/
+        const MAX_BATCH = 64;
+        const frameDeadline = performance.now() + 50;
+        let batchCount = 0;
+        do {
+            tickSingleInstruction();
+            style = getComputedStyle(terminalEl);
+            pc = readPc(style);
+            if (!Number.isNaN(pc) && terminalPcs.has(pc)) {
+                halted = true;
+                break;
+            }
+            if (style.getPropertyValue("--wait_input").trim() === "1") {
+                break;
+            }
+            batchCount += 1;
+        } while (batchCount < MAX_BATCH && performance.now() < frameDeadline);
+        /*__WSS_KEEP_JS_CLOCK_FAST_BATCH_END__*/
 
         if (followScreenBottom) {
             scrollScreenToBottom();

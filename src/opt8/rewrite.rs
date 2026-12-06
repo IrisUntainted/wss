@@ -92,7 +92,7 @@ pub(super) fn map_kind(kind: Inst8Kind, mut f: impl FnMut(Val8) -> Val8) -> Inst
     }
     macro_rules! ad {
         ($a:expr) => {
-            Addr::new(f($a.lo), f($a.hi))
+            Addr::new24(f($a.lo), f($a.hi), f($a.b2))
         };
     }
     match kind {
@@ -201,6 +201,10 @@ pub(super) fn map_kind(kind: Inst8Kind, mut f: impl FnMut(Val8) -> Val8) -> Inst
             base,
             addr: ad!(addr),
             delta,
+        },
+        RomReadByte { idx, lane } => RomReadByte {
+            idx: ad!(idx),
+            lane,
         },
         CsStore { offset, val } => CsStore {
             offset,

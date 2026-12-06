@@ -76,6 +76,7 @@ pub enum Node {
 pub enum ListSep {
     Space,
     Comma,
+    Adjacent,
 }
 
 #[derive(Clone, Debug, PartialEq)]

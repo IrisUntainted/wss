@@ -125,6 +125,7 @@ pub enum Inst {
         args: Vec<IrNode>,
     },
     Putchar(IrNode),
+    RomRead(IrNode),
     /// The pressed key. When none is held, a blocking read waits; a
     /// non-blocking one yields -1.
     Getchar {

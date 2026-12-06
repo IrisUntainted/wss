@@ -9,14 +9,14 @@
 use super::*;
 
 /// The four byte positions of an i32 at `base`: (`base` field, lane).
-fn byte_pos(base: u16, j: usize) -> (u16, u8) {
-    (base + 2 * (j as u16 / 2), (j % 2) as u8)
+fn byte_pos(base: u32, j: usize) -> (u32, u8) {
+    (base + 2 * (j as u32 / 2), (j % 2) as u8)
 }
 
 /// Positions of a block's stores and register definitions.
 struct BlockIndex {
     /// First store to each `(base, addr, lane)`.
-    stores: HashMap<(u16, Addr, u8), usize>,
+    stores: HashMap<(u32, Addr, u8), usize>,
     /// First definition of each register.
     defs: HashMap<Val8, usize>,
 }

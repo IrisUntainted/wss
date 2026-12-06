@@ -23,6 +23,7 @@ pub(super) fn inst_uses(inst: &Inst) -> Vec<IrNode> {
         | Inst::GlobalSet(_, value_ref)
         | Inst::Unary { val: value_ref, .. }
         | Inst::Putchar(value_ref)
+        | Inst::RomRead(value_ref)
         | Inst::Load {
             addr: value_ref, ..
         }

@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::ast::{AstRef, BinOp, Node, RelOp, UnOp};
 use crate::ir::{BasicBlock, Inst, IrNode, Terminator};
 use crate::ir8::{
-    BoolNary8, BuiltinId, CallTarget, Inst8Kind, Ir8Program, PC_STRIDE, Pc, Terminator8, TrapCode,
+    BoolNary8, BuiltinId, CallTarget, Inst8Kind, Ir8Program, Pc, Terminator8, TrapCode,
     Val8, Word,
 };
 use crate::module::{AstFuncBody, AstModule, ConstInit, HostFn, IrFuncBody, IrModule};
@@ -215,6 +215,7 @@ fn print_ir_inst(out: &mut String, r: IrNode, inst: &Inst) {
             write_ir_operands(out, args);
         }
         Inst::Putchar(v) => w!(out, "putchar %{v}"),
+        Inst::RomRead(v) => w!(out, "rom_read %{v}"),
         Inst::Getchar { blocking } => w!(out, "{}", HostFn::getchar(*blocking).name()),
         Inst::Random => w!(out, "rand"),
         Inst::Drop => w!(out, "drop"),
@@ -536,7 +537,7 @@ pub fn print_program(prog: &Ir8Program) -> String {
         .func_entries
         .get(prog.entry_func as usize)
         .copied()
-        .unwrap_or_else(|| Pc::new(prog.entry_func as u16 * PC_STRIDE));
+        .unwrap_or_else(|| Pc::new(0));
     wl!(out, "entry: $B{}", entry.index());
     wl!(out, "num_regs: {}", prog.num_vregs);
     wl!(out, "cycles: {}", prog.cycles.len());
@@ -737,6 +738,13 @@ fn print_inst8(out: &mut String, inst: &crate::ir8::Inst8) {
             fmt_val8(addr.lo),
             fmt_val8(addr.hi),
             fmt_val8(*val)
+        ),
+        Inst8Kind::RomReadByte { idx, lane } => w!(
+            out,
+            "rom.read [{}:{}:{}] lane={lane}",
+            fmt_val8(idx.lo),
+            fmt_val8(idx.hi),
+            fmt_val8(idx.b2)
         ),
         Inst8Kind::Getchar { blocking } => w!(out, "{}", HostFn::getchar(*blocking).name()),
         Inst8Kind::Putchar(v) => w!(out, "putchar {}", fmt_val8(*v)),
@@ -980,6 +988,7 @@ fn write_css_expr(node: &CssNode, math_ctx: bool, out: &mut String) {
             let sep = match sep {
                 CssListSep::Space => " ",
                 CssListSep::Comma => ", ",
+                CssListSep::Adjacent => "",
             };
             write_joined(items, sep, out, |item, out| {
                 write_css_expr(item, false, out)

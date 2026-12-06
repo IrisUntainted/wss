@@ -20,14 +20,16 @@ pub(crate) enum HostFn {
     TryGetchar,
     Putchar,
     Rand,
+    RomRead,
 }
 
 impl HostFn {
-    pub(crate) const ALL: [HostFn; 4] = [
+    pub(crate) const ALL: [HostFn; 5] = [
         HostFn::Getchar,
         HostFn::TryGetchar,
         HostFn::Putchar,
         HostFn::Rand,
+        HostFn::RomRead,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -36,6 +38,7 @@ impl HostFn {
             HostFn::TryGetchar => "try_getchar",
             HostFn::Putchar => "putchar",
             HostFn::Rand => "rand",
+            HostFn::RomRead => "rom_read",
         }
     }
 
@@ -56,7 +59,7 @@ impl HostFn {
     // TODO(i64): imported runtime ABI is currently fixed to i32 signatures.
     pub(crate) fn params(self) -> &'static [ValType] {
         match self {
-            HostFn::Putchar => &[ValType::I32],
+            HostFn::Putchar | HostFn::RomRead => &[ValType::I32],
             HostFn::Getchar | HostFn::TryGetchar | HostFn::Rand => &[],
         }
     }

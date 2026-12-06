@@ -306,7 +306,7 @@ fn emit_html_chunks_large_generated_css_sections() {
         "expected chunked output, got line length {}",
         max_line
     );
-    assert!(html.contains("@function --read_m16_0"));
+    assert!(!html.contains("@function --read_m16_0"));
     assert!(html.contains(".memvis { width:"));
     assert!(html.contains("var(--mv-0)"));
 }
@@ -394,8 +394,8 @@ fn emit_html_memory_visualizer_tracks_read_and_write_slots() {
         // snapshot, which already holds this cycle's stores.
         "style(--i: 0): var(--_2m000, 0)",
         // The visualizer reads the execute snapshot: cells have no declaration.
-        "hsl(0 0% calc(--mhi(var(--_0m000)) * 100% / 255))",
-        "hsl(0 0% calc(--mlo(var(--_0m000)) * 100% / 255))",
+        "hsl(0 0% calc(mod(round(down, calc(var(--_0m000) / 256)), 256) * 100% / 255))",
+        "hsl(0 0% calc(mod(var(--_0m000), 256) * 100% / 255))",
     ] {
         assert!(html.contains(s), "missing {s} in:\n{html}");
     }
@@ -427,8 +427,7 @@ fn emit_html_callstack_visualizer_tracks_read_and_write_slots() {
         "id=\"ind-sp\"",
         "@function --csmerge(--idx <integer>, --prev <integer>) returns <integer>",
         "style(--ctl0: var(--idx))",
-        "--cswdp0: var(--nb, 0) var(--na, if(style(--cswdp_any: 0): 0; else: if(",
-        "@property --cswdp0 { syntax: \"<integer>\";",
+        "--cswdp0: var(--nb, 0)var(--na, if(style(--cswdp_any: 0): 0; else: if(",
         "--cswdps0: var(--nb, 0) var(--na, if(style(--cswdp0: 0): ));",
         "--cswdpk0: var(--nb, 0) var(--na, if(not style(--cswdp0: 0): ));",
         &format!(
@@ -440,6 +439,7 @@ fn emit_html_callstack_visualizer_tracks_read_and_write_slots() {
     ] {
         assert!(html.contains(s), "missing {s}");
     }
+    assert!(!html.contains("@property --cswdp0"));
     // No globals: the G0 indicator would read undefined `--g0_*` lanes.
     assert!(!html.contains("#ind-g0::before"));
     assert!(!html.contains("id=\"ind-g0\""));
@@ -526,20 +526,21 @@ fn emit_html_includes_keyboard_ui_when_getchar_is_used() {
         "@property --kb",
         "@property --wait_input",
         "--wait_input: var(--nb, 0) var(--na, if(",
-        "--eq(var(--kb), -1)",
-        "@function --eqz(--a <number>) returns <integer>",
+        // Blocking Getchar preserves `--sel(--ne(var(--kb), -1), ...)` for probe.rs.
+        "--sel(--ne(var(--kb), -1), mod(var(--kb), 256),",
         "@function --ne(--a <number>, --b <number>) returns <integer>",
         "class=\"kb\"",
         "class=\"input-hint\"",
         "data-key=\"32\"",
         ".unsupported { --support: --support-test(); display: if(style(--support:2):none; else:flex); position: fixed; inset: 0; z-index: 100;",
     ] {
-        assert!(html.contains(s));
+        assert!(html.contains(s), "missing {s}");
     }
+    assert!(!html.contains("@function --eqz("));
 }
 
 #[test]
-fn emit_html_includes_ne_helper_when_clz_builtin_is_used() {
+fn emit_html_inlines_and_prunes_tiny_helpers_for_clz_builtin() {
     let arg = reg_word(0);
     let program = prog(
         4,
@@ -559,8 +560,8 @@ fn emit_html_includes_ne_helper_when_clz_builtin_is_used() {
     );
 
     let html = emit_program(&program).expect("emit should succeed");
-    assert!(html.contains("@function --eqz(--a <number>) returns <integer>"));
-    assert!(html.contains("@function --ne(--a <number>, --b <number>) returns <integer>"));
+    assert!(!html.contains("@function --eqz("));
+    assert!(!html.contains("@function --ne("));
 }
 
 #[test]
@@ -580,7 +581,8 @@ fn emit_html_pc_fallback_increments_for_trivial_fallthrough() {
     );
 
     let html = emit_program(&program).expect("emit should succeed");
-    assert!(html.contains("--sel(--lt(var(--_1pc), 0), var(--_1pc), calc(var(--_1pc) + 1))"));
+    assert!(html.contains("round(down, calc((1 - sign(calc(var(--_1pc) - 0))) / 2))"));
+    assert!(html.contains("calc(var(--_1pc) + 1)"));
 }
 
 #[test]
@@ -723,8 +725,7 @@ fn emit_html_memory_store_merge_expr_flattens_slot_conditions() {
         "style(--mta0b: var(--hi))",
         "--mta0: var(--nb, 0) var(--na, if(",
         "--mta0b: var(--nb, 0) var(--na, if(",
-        "--mwdp0: var(--nb, 0) var(--na, if(style(--mwdp_any: 0): 0; else: if(",
-        "@property --mwdp0 { syntax: \"<integer>\";",
+        "--mwdp0: var(--nb, 0)var(--na, if(style(--mwdp_any: 0): 0; else: if(",
         "--mwdps0: var(--nb, 0) var(--na, if(style(--mwdp0: 0): ));",
         "--mwdpk0: var(--nb, 0) var(--na, if(not style(--mwdp0: 0): ));",
         &format!(
@@ -736,13 +737,14 @@ fn emit_html_memory_store_merge_expr_flattens_slot_conditions() {
     ] {
         assert!(html.contains(s), "missing {s}");
     }
+    assert!(!html.contains("@property --mwdp0"));
 }
 
 #[test]
-fn emit_html_memory_store_merge_expr_uses_byte_helpers_when_no_writes() {
+fn emit_html_prunes_unused_byte_helpers_after_inlining() {
     let html = emit_program(&minimal_exit_program()).expect("emit should succeed");
-    assert!(html.contains("@function --mlo(--w <number>) returns <integer>"));
-    assert!(html.contains("@function --mhi(--w <number>) returns <integer>"));
+    assert!(!html.contains("@function --mlo("));
+    assert!(!html.contains("@function --mhi("));
 }
 
 #[test]
@@ -762,8 +764,8 @@ fn emit_html_return_falls_back_to_callstack_top_when_cs_load_pc_is_in_prior_cycl
 
     let html = emit_program(&program).expect("emit should succeed");
     assert!(html.contains("style(--_1pc: 2): --sel("));
-    // `0 <= sp < N` folds to `sp < N`: the stack pointer is never negative.
-    assert!(html.contains("style(--_1pc: 2): --sel(--lt(var(--_1cs_sp), "));
+    // `0 <= sp < N` folds to `sp < N` (inlined from `--lt`), keeping the bounds check.
+    assert!(html.contains("style(--_1pc: 2): --sel(round(down, calc((1 - sign(calc(var(--_1cs_sp) - "));
     assert!(html.contains("--read_cs(round(down, var(--_1cs_sp) / 32), var(--_1cs_sp))"));
 }
 
@@ -944,4 +946,124 @@ fn emit_html_skips_logic_in_base_pass() {
     assert!(html.contains("--pc: var(--nb, 0) var(--na, if("));
     assert!(html.contains("--_1pc: var(--_2pc, "));
     assert!(!html.contains("--_1pc: var(--nb"));
+}
+
+#[test]
+fn emit_html_buckets_large_pc_chains_and_uses_non_inherited_internal_props() {
+    // 40 cycles spanning 2 buckets (0..32 and 32..40), each writing r0 uniquely.
+    let cycles: Vec<Cycle> = (0..40u16)
+        .map(|i| {
+            let term = if i + 1 < 40 {
+                Terminator8::Goto(Pc::new(i + 1))
+            } else {
+                Terminator8::Exit { val: None }
+            };
+            cycle(
+                i,
+                vec![Inst8::with_dst(
+                    Val8::reg(0),
+                    Inst8Kind::Sub(Val8::reg(0), Val8::imm((i as u8).wrapping_add(1))),
+                )],
+                term,
+            )
+        })
+        .collect();
+    let html = emit_program(&prog(1, cycles)).expect("emit should succeed");
+    assert!(html.contains("@property --pc { syntax: \"<integer>\"; initial-value: 0; inherits: true; }"));
+    assert!(html.contains("@property --r0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"));
+    assert!(html.contains("@property --pc_hi_r { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"));
+    assert!(html.contains("--pc_hi: var(--pc_hi_r);"));
+    assert!(html.contains("style(--pc_hi: 0)"));
+    assert!(html.contains("style(--pc_hi: 1)"));
+    assert!(html.contains("performance.now() + 50"));
+}
+
+#[test]
+fn emit_chunked_read_inner_functions_are_untyped() {
+    let mut out = String::new();
+    let reads: Vec<(usize, String)> = (0..64).map(|i| (i, (i + 1).to_string())).collect();
+    Emitter::emit_chunked_read_function(&mut out, "--f", &reads);
+    assert!(out.contains("@function --f_0(--i) { result: if("));
+    assert!(out.contains("@function --f_1(--i) { result: if("));
+}
+
+#[test]
+fn emit_html_js_memory_and_rom_lut() {
+    let addr = crate::ir8::Addr::new24(Val8::reg(0), Val8::reg(1), Val8::reg(2));
+    let program = exit_prog(
+        4,
+        vec![
+            Inst8::with_dst(Val8::reg(3), Inst8Kind::LoadMem { base: 0, addr, lane: 0 }),
+            Inst8::no_dst(Inst8Kind::StoreMem {
+                base: 0,
+                addr,
+                lane: 1,
+                val: Val8::reg(3),
+            }),
+            Inst8::with_dst(Val8::reg(3), Inst8Kind::RomReadByte { idx: addr, lane: 0 }),
+        ],
+    );
+    let config = EmitConfig::default()
+        .with_memory_bytes_cap(262144)
+        .unwrap()
+        .with_js_memory(true)
+        .unwrap()
+        .with_rom_bytes(vec![0x78, 0x56, 0x34, 0x12, 0xef, 0xbe, 0xad, 0xde]);
+    let html = emit_program_with_config(&program, config).expect("emit should succeed");
+    assert!(html.contains("const jsMem = new Uint8Array(262144);"));
+    assert!(html.contains("@property --jml_n"));
+    assert!(html.contains("@property --jmla0"));
+    assert!(html.contains("@property --jms_n"));
+    assert!(html.contains("@property --jmsa0"));
+    assert!(!html.contains("--_0m000"));
+    assert!(!html.contains("--read_m16"));
+    assert!(html.contains("@function --rom_l2_0_0(--l) { result: if("));
+    assert!(html.contains("@function --rom_read(--i <integer>)"));
+    assert!(!html.contains("@property --romv0"));
+    assert!(html.contains("@container style(--clk: 3) or style(--clk: 0)"));
+}
+
+#[test]
+fn emit_html_fast_pc_id_dispatch_and_write_ports() {
+    let addr = crate::ir8::Addr::new24(Val8::reg(0), Val8::reg(1), Val8::reg(2));
+    let program = prog(
+        4,
+        vec![
+            cycle(
+                0,
+                vec![
+                    Inst8::with_dst(Val8::reg(3), Inst8Kind::LoadMem { base: 0, addr, lane: 0 }),
+                    Inst8::with_dst(Val8::reg(0), Inst8Kind::Sub(Val8::reg(0), Val8::imm(1))),
+                ],
+                Terminator8::Goto(Pc::new(1)),
+            ),
+            cycle(
+                1,
+                Vec::new(),
+                Terminator8::Exit {
+                    val: Some(crate::ir8::ValueWords::one(reg_word(0))),
+                },
+            ),
+        ],
+    );
+    let config = EmitConfig::default()
+        .with_js_memory(true)
+        .unwrap()
+        .with_fast_pc(true)
+        .unwrap();
+    let html = emit_program_with_config(&program, config).expect("emit should succeed");
+    assert!(html.contains("<div class=\"terminal\">"));
+    assert!(html.contains("#l0 {"));
+    assert!(html.contains("#p0 {"));
+    assert!(html.contains(".c1 > .terminal { animation-play-state: running, paused; }"));
+    assert!(
+        html.contains("@property --w0 { syntax: \"<integer>\"; initial-value: 0; inherits: false; }"),
+        "missing --w0 in:\n{html}"
+    );
+    assert!(html.contains("--rg0: var(--w0);"));
+    assert!(!html.contains("@property --r0 "));
+    assert!(!html.contains("--_1r0:"));
+    assert!(html.contains("--_0rg0: var(--rg0, var(--_2rg0, 0));"));
+    assert!(html.contains("--_2rg0: var(--_0rg0, 0);"));
+    assert!(html.contains("clkEl.className = \"clk c\" + phase;"));
 }

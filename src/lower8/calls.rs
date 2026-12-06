@@ -54,7 +54,7 @@ pub(super) fn build_callee_setup(
         .get(callee_id as usize)
         .with_context(|| format!("{op_name} references missing function {callee_id}"))?;
     let callee_arg_vregs = flatten_local_prefix(&callee_alloc.local_vregs, arg_count)?;
-    Ok((Pc::new(callee_id as u16 * PC_STRIDE), callee_arg_vregs))
+    Ok((Pc::new(callee_id as u16), callee_arg_vregs))
 }
 
 pub(super) fn emit_call_with_cs(
@@ -162,6 +162,24 @@ fn emit_indirect_target_case(
             let dst = b.alloc_word();
             for (dst_lane, src) in dst.bytes().into_iter().zip(bytes) {
                 b.emit(Inst8::with_dst(dst_lane, Inst8Kind::Copy(src)));
+            }
+            b.set_ret_from_word(dst);
+            finish_indirect_case(b, join_pc);
+        }
+        IndirectTargetKind::Host(HostFn::RomRead) => {
+            let arg = arg_words
+                .first()
+                .with_context(|| format!("{op_name} rom_read call missing argument"))?;
+            let idx = arg.lo24();
+            let dst = b.alloc_word();
+            for (lane, d) in dst.bytes().into_iter().enumerate() {
+                b.emit(Inst8::with_dst(
+                    d,
+                    Inst8Kind::RomReadByte {
+                        idx,
+                        lane: lane as u8,
+                    },
+                ));
             }
             b.set_ret_from_word(dst);
             finish_indirect_case(b, join_pc);

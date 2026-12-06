@@ -5,9 +5,7 @@ use anyhow::{Context, bail};
 use crate::constants::{
     SCHEDULE_MAX_COMPLEXITY_PER_CYCLE, SCHEDULE_MAX_OPS_PER_CYCLE, SCHEDULE_MAX_STORE_MEM_PER_CYCLE,
 };
-use crate::ir8::{
-    Addr, CallTarget, Cycle, Inst8, Inst8Kind, Ir8Program, PC_STRIDE, Pc, Terminator8,
-};
+use crate::ir8::{Addr, CallTarget, Cycle, Inst8, Inst8Kind, Ir8Program, Pc, Terminator8};
 
 #[derive(Clone)]
 struct ScheduledBlock {
@@ -25,12 +23,12 @@ struct PendingCycle {
 }
 
 impl PendingCycle {
-    fn can_append(&self, inst: &Inst8, profile: InstProfile) -> bool {
+    fn can_append(&self, inst: &Inst8, profile: InstProfile, max_ops: usize, max_complexity: usize) -> bool {
         !self.ops.is_empty()
             && !profile.is_getchar
             && (!profile.is_store_mem || self.mem_store_count < SCHEDULE_MAX_STORE_MEM_PER_CYCLE)
-            && (self.ops.len() < SCHEDULE_MAX_OPS_PER_CYCLE)
-            && (self.complexity + profile.complexity <= SCHEDULE_MAX_COMPLEXITY_PER_CYCLE)
+            && (self.ops.len() < max_ops)
+            && (self.complexity + profile.complexity <= max_complexity)
             && self
                 .ops
                 .iter()
@@ -68,14 +66,39 @@ impl InstProfile {
     }
 }
 
+#[cfg(test)]
 pub fn schedule(ir8: &mut Ir8Program) -> anyhow::Result<()> {
+    schedule_with_config(ir8, false, false, false)
+}
+
+pub fn schedule_with_config(
+    ir8: &mut Ir8Program,
+    fast_pc: bool,
+    js_memory: bool,
+    js_coprocessor: bool,
+) -> anyhow::Result<()> {
     let mut scheduled_funcs: Vec<Vec<ScheduledBlock>> = Vec::with_capacity(ir8.func_blocks.len());
     let mut first_pc_map: HashMap<Pc, Pc> = HashMap::new();
+
+    let mut next_pc: u32 = 0;
 
     for (func_id, blocks) in ir8.func_blocks.iter().enumerate() {
         let mut scheduled_blocks = Vec::with_capacity(blocks.len());
         for block in blocks {
-            let mut groups = schedule_block_ops(&block.insts);
+            let mut groups = if fast_pc {
+                schedule_block_ops_fast_pc(
+                    &block.insts,
+                    &block.terminator,
+                    js_memory,
+                    js_coprocessor,
+                )
+            } else {
+                schedule_block_ops_with_limits(
+                    &block.insts,
+                    SCHEDULE_MAX_OPS_PER_CYCLE,
+                    SCHEDULE_MAX_COMPLEXITY_PER_CYCLE,
+                )
+            };
             if groups.is_empty() {
                 groups.push(Vec::new());
             }
@@ -87,15 +110,17 @@ pub fn schedule(ir8: &mut Ir8Program) -> anyhow::Result<()> {
             });
         }
 
-        let mut next_local_pc: u16 = 0;
         for block in &mut scheduled_blocks {
             block.new_pcs = Vec::with_capacity(block.op_groups.len());
             for _ in 0..block.op_groups.len() {
-                if next_local_pc >= PC_STRIDE {
-                    bail!("function {} exceeds PC_STRIDE while scheduling", func_id);
+                if next_pc > u32::from(u16::MAX) {
+                    bail!(
+                        "program exceeds u16 PC space while scheduling function {}",
+                        func_id
+                    );
                 }
-                let pc = Pc::new(func_id as u16 * PC_STRIDE + next_local_pc);
-                next_local_pc += 1;
+                let pc = Pc::new(next_pc as u16);
+                next_pc += 1;
                 block.new_pcs.push(pc);
             }
             first_pc_map.insert(block.old_pc, block.new_pcs[0]);
@@ -144,7 +169,158 @@ pub fn schedule(ir8: &mut Ir8Program) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Intra-cycle ALU DAG chaining scheduler for `--fast-pc` (`#pN`) mode.
+///
+/// Packs sequential pure-ALU / copy / cmp / select / store / rom-read chains
+/// into the same cycle via intra-cycle CSS temps (`--t0..--tM`), breaking only
+/// on:
+/// - `LoadMem` in `js_memory` mode whose address depends on a same-cycle def
+///   (Phase 2 `#lN` only sees latched `--_2*` registers)
+/// - `StoreMem` / `LoadMem` / `Cs*` / `Global*` / `IO` effect conflicts
+/// - Blocking `Getchar`
+/// - Per-cycle caps (ops, complexity, temps, chain depth, store slots)
+/// - Trailing JS-coprocessor `CallSetup` whose operands were defined in the
+///   last cycle (appends a trailing empty cycle so Phase 2 sees latched args).
+fn schedule_block_ops_fast_pc(
+    insts: &[Inst8],
+    terminator: &Terminator8,
+    js_memory: bool,
+    js_coprocessor: bool,
+) -> Vec<Vec<Inst8>> {
+    const MAX_FAST_OPS: usize = 96;
+    const MAX_FAST_COMPLEXITY: usize = 192;
+    const MAX_FAST_TEMPS: usize = 48;
+    const MAX_CHAIN_DEPTH: usize = 12;
+
+    let mut cycles: Vec<Vec<Inst8>> = Vec::new();
+    let mut cur_ops: Vec<Inst8> = Vec::new();
+    let mut cur_complexity: usize = 0;
+    let mut cur_mem_stores: usize = 0;
+    let mut cur_temps: usize = 0;
+    let mut cur_defs: HashMap<u16, usize> = HashMap::new(); // vreg -> chain depth
+
+    let flush = |cycles: &mut Vec<Vec<Inst8>>,
+                 cur_ops: &mut Vec<Inst8>,
+                 cur_complexity: &mut usize,
+                 cur_mem_stores: &mut usize,
+                 cur_temps: &mut usize,
+                 cur_defs: &mut HashMap<u16, usize>| {
+        if !cur_ops.is_empty() {
+            cycles.push(std::mem::take(cur_ops));
+            *cur_complexity = 0;
+            *cur_mem_stores = 0;
+            *cur_temps = 0;
+            cur_defs.clear();
+        }
+    };
+
+    for inst in insts {
+        let profile = InstProfile::from_inst(inst);
+        if profile.is_getchar {
+            flush(
+                &mut cycles,
+                &mut cur_ops,
+                &mut cur_complexity,
+                &mut cur_mem_stores,
+                &mut cur_temps,
+                &mut cur_defs,
+            );
+            cycles.push(vec![inst.clone()]);
+            continue;
+        }
+
+        let uses = inst.uses();
+        let is_js_load = js_memory && matches!(inst.kind, Inst8Kind::LoadMem { .. });
+        let input_depth = uses
+            .iter()
+            .filter_map(|v| cur_defs.get(&v.expect_vreg()).copied())
+            .max()
+            .unwrap_or(0);
+        let new_depth = if inst.dst.is_some() {
+            input_depth + 1
+        } else {
+            input_depth
+        };
+
+        let can_pack = !cur_ops.is_empty()
+            && !(is_js_load && input_depth > 0)
+            && (!profile.is_store_mem || cur_mem_stores < SCHEDULE_MAX_STORE_MEM_PER_CYCLE)
+            && cur_ops.len() < MAX_FAST_OPS
+            && cur_complexity + profile.complexity <= MAX_FAST_COMPLEXITY
+            && cur_temps + usize::from(inst.dst.is_some()) <= MAX_FAST_TEMPS
+            && new_depth <= MAX_CHAIN_DEPTH
+            && cur_ops
+                .iter()
+                .all(|prev| !effect_conflict(&prev.kind, &inst.kind, false));
+
+        if !can_pack {
+            flush(
+                &mut cycles,
+                &mut cur_ops,
+                &mut cur_complexity,
+                &mut cur_mem_stores,
+                &mut cur_temps,
+                &mut cur_defs,
+            );
+        }
+
+        let eff_depth = uses
+            .iter()
+            .filter_map(|v| cur_defs.get(&v.expect_vreg()).copied())
+            .max()
+            .unwrap_or(0);
+        cur_ops.push(inst.clone());
+        cur_complexity += profile.complexity;
+        cur_mem_stores += usize::from(profile.is_store_mem);
+        if let Some(dst) = inst.dst {
+            cur_temps += 1;
+            cur_defs.insert(dst.expect_vreg(), eff_depth + 1);
+        }
+    }
+
+    // If the block terminates with a JS-coprocessor builtin whose inputs were
+    // written in the current cycle, split into a trailing empty cycle so Phase 2
+    // `#lN` reads latched `--_2*` registers instead of Phase-3 `--t*` temps.
+    let needs_cop_split = js_coprocessor
+        && matches!(
+            terminator,
+            Terminator8::CallSetup {
+                callee_entry: CallTarget::Builtin(_),
+                ..
+            }
+        )
+        && terminator
+            .uses()
+            .iter()
+            .any(|v| cur_defs.contains_key(&v.expect_vreg()));
+
+    flush(
+        &mut cycles,
+        &mut cur_ops,
+        &mut cur_complexity,
+        &mut cur_mem_stores,
+        &mut cur_temps,
+        &mut cur_defs,
+    );
+    if needs_cop_split {
+        cycles.push(Vec::new());
+    }
+    cycles
+}
+
 pub(crate) fn schedule_block_ops(insts: &[Inst8]) -> Vec<Vec<Inst8>> {
+    schedule_block_ops_with_limits(
+        insts,
+        SCHEDULE_MAX_OPS_PER_CYCLE,
+        SCHEDULE_MAX_COMPLEXITY_PER_CYCLE,
+    )
+}
+
+fn schedule_block_ops_with_limits(
+    insts: &[Inst8],
+    max_ops: usize,
+    max_complexity: usize,
+) -> Vec<Vec<Inst8>> {
     if insts.is_empty() {
         return Vec::new();
     }
@@ -186,7 +362,7 @@ pub(crate) fn schedule_block_ops(insts: &[Inst8]) -> Vec<Vec<Inst8>> {
             ready
                 .iter()
                 .enumerate()
-                .filter(|&(_, &i)| current.can_append(&insts[i], profiles[i]))
+                .filter(|&(_, &i)| current.can_append(&insts[i], profiles[i], max_ops, max_complexity))
                 .max_by_key(|&(_, &i)| (height[i], std::cmp::Reverse(i)))
                 .map(|(idx, _)| idx)
         };
@@ -225,7 +401,7 @@ fn inst_complexity(kind: &Inst8Kind) -> usize {
         Inst8Kind::MulLo(_, _) | Inst8Kind::MulHi(_, _) | Inst8Kind::Mul32Byte { .. } => 3,
         Inst8Kind::Cmp32 { .. } => 2,
         Inst8Kind::DivRem32ConstByte { .. } | Inst8Kind::DivRem32Byte { .. } => 3,
-        Inst8Kind::LoadMem { .. } | Inst8Kind::StoreMem { .. } => 3,
+        Inst8Kind::LoadMem { .. } | Inst8Kind::StoreMem { .. } | Inst8Kind::RomReadByte { .. } => 3,
         Inst8Kind::MemInc32 { .. } => 6,
         Inst8Kind::GlobalGetByte { .. } | Inst8Kind::GlobalSetByte { .. } => 2,
         Inst8Kind::CsStore { .. }
@@ -493,7 +669,7 @@ mod tests {
     fn addr() -> Addr {
         Addr::new(r(10), r(11))
     }
-    fn st(base: u16, addr: Addr, lane: u8, val: u16) -> Inst8 {
+    fn st(base: u32, addr: Addr, lane: u8, val: u16) -> Inst8 {
         Inst8::no_dst(Inst8Kind::StoreMem {
             base,
             addr,
@@ -501,7 +677,7 @@ mod tests {
             val: r(val),
         })
     }
-    fn ld(dst: u16, base: u16, addr: Addr, lane: u8) -> Inst8 {
+    fn ld(dst: u16, base: u32, addr: Addr, lane: u8) -> Inst8 {
         Inst8::with_dst(r(dst), Inst8Kind::LoadMem { base, addr, lane })
     }
     fn cs_st(offset: u16, val: u16) -> Inst8 {
@@ -643,7 +819,7 @@ mod tests {
     #[test]
     fn schedule_packs_more_than_sixteen_independent_mem_stores() {
         let a = addr();
-        let insts: Vec<Inst8> = (0..17).map(|i| st(i, a, 0, 20 + i)).collect();
+        let insts: Vec<Inst8> = (0..17u16).map(|i| st(u32::from(i), a, 0, 20 + i)).collect();
         check_lens(&insts, &[17]);
     }
 
@@ -782,5 +958,35 @@ mod tests {
     #[test]
     fn schedule_splits_add_from_dependent_store() {
         check_lens(&[sub(20, 1, 2), st(0, addr(), 0, 20)], &[1, 1]);
+    }
+
+    #[test]
+    fn schedule_fast_pc_chains_alu_dag_and_breaks_on_js_load_dep() {
+        let a = addr();
+        let insts = vec![
+            sub(1, 0, 1),
+            sub(2, 1, 2),
+            sub(3, 2, 3),
+            st(0, a, 0, 3),
+        ];
+        let cycles =
+            super::schedule_block_ops_fast_pc(&insts, &Terminator8::Exit { val: None }, true, false);
+        assert_eq!(cycles.len(), 1, "4-op RAW ALU+store chain should pack into 1 cycle");
+        assert_eq!(cycles[0].len(), 4);
+
+        let load_dep = vec![
+            sub(10, 0, 1),
+            ld(20, 0, Addr::new(r(10), r(11)), 0),
+            sub(21, 20, 1),
+        ];
+        let cycles =
+            super::schedule_block_ops_fast_pc(&load_dep, &Terminator8::Exit { val: None }, true, false);
+        assert_eq!(
+            cycles.len(),
+            2,
+            "js_memory load must break after address def, then chain ALU after load"
+        );
+        assert_eq!(cycles[0].len(), 1);
+        assert_eq!(cycles[1].len(), 2);
     }
 }

@@ -5,8 +5,8 @@ use crate::emit::{EmitConfig, emit_program, emit_program_with_memory_layout};
 use crate::lower8::{Lower8Config, lower8_module_with_config};
 use crate::module::decode_module_info;
 use crate::print::{print_ir8_program, print_module_ast, print_module_ir, print_program};
-use crate::regalloc::regalloc;
-use crate::schedule::schedule;
+use crate::regalloc::regalloc_with_config;
+use crate::schedule::schedule_with_config;
 use crate::validate::validate;
 use crate::{lower::lower_module, parse::parse_module};
 use anyhow::{Context, Result};
@@ -107,6 +107,13 @@ cli! {
     flag no_js_clock (long = "no-js-clock", conflicts_with = "js_clock");
     /// Enable JS coprocessor for div/rem and bitwise builtins.
     flag js_coprocessor (long = "js-coprocessor", conflicts_with = "no_js_clock");
+    /// Back linear memory with a JS Uint8Array instead of CSS custom properties.
+    flag js_memory (long = "js-memory", conflicts_with = "no_js_clock");
+    /// Use O(1) `#pN` ID-based PC dispatch and sparse register write-ports.
+    flag fast_pc (long = "fast-pc", conflicts_with_all = ["no_js_clock", "js_clock_debugger", "split_pc"]);
+    /// Optional binary ROM image served via the pure-CSS `rom_read(word_idx)` LUT.
+    #[arg(long = "rom")]
+    rom: Option<PathBuf>;
     /// Enable JS clock debugger popup with speed controls and step execution.
     flag js_clock_debugger (long = "js-clock-debugger", conflicts_with = "no_js_clock");
     /// Permute the program counter labels assigned by the scheduler.
@@ -186,6 +193,8 @@ fn main() -> Result<()> {
     let args = Cli::parse();
     let js_clock = args.js_clock_enabled();
     let dump = args.dump_config();
+    let fast_pc =
+        args.fast_pc || (args.js_memory && !args.js_clock_debugger && args.split_pc.is_none());
     let emit_config = EmitConfig::new(
         args.memory_bytes,
         args.stack_slots,
@@ -196,7 +205,16 @@ fn main() -> Result<()> {
         !args.no_memory_trap,
         !args.no_callstack_trap,
         !args.no_indicators,
-    )?;
+    )?
+    .with_js_memory(args.js_memory)?
+    .with_fast_pc(fast_pc)?;
+    let emit_config = if let Some(rom_path) = &args.rom {
+        let rom_bytes = std::fs::read(rom_path)
+            .with_context(|| format!("failed to read ROM file '{}'", rom_path.display()))?;
+        emit_config.with_rom_bytes(rom_bytes)
+    } else {
+        emit_config
+    };
 
     let wasm_bytes = std::fs::read(&args.wasm_file).with_context(|| {
         format!(
@@ -223,11 +241,11 @@ fn main() -> Result<()> {
     )?;
     dump_stage(dump.ir8, "IR8", || print_ir8_program(&ir8));
 
-    opt8::run(&mut ir8);
+    opt8::run_with_config(&mut ir8, args.js_memory);
     dump_stage(dump.ir8_opt, "IR8 (opt)", || print_ir8_program(&ir8));
 
-    let mut ir8 = regalloc(ir8, args.max_phys_regs)?;
-    schedule(&mut ir8)?;
+    let mut ir8 = regalloc_with_config(ir8, args.max_phys_regs, fast_pc)?;
+    schedule_with_config(&mut ir8, fast_pc, args.js_memory, args.js_coprocessor)?;
 
     let mut seeds_used: Vec<(&'static str, u64)> = Vec::new();
     let mut take = |name: &'static str, slot: Option<OptionalSeed>, fallback: u64| {

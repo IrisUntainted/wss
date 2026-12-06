@@ -7,7 +7,7 @@ pub const DEFAULT_JS_CLOCK_ENABLED: bool = true;
 pub const DEFAULT_JS_COPROCESSOR_ENABLED: bool = false;
 #[cfg(test)]
 pub const DEFAULT_JS_CLOCK_DEBUGGER_ENABLED: bool = false;
-pub const MAX_ADDRESSABLE_MEMORY_BYTES: u32 = (u16::MAX as u32) + 1;
+pub const MAX_ADDRESSABLE_MEMORY_BYTES: u32 = 1 << 20;
 pub const DEFAULT_MAX_PHYS_REGS: u16 = 256;
 
 pub const SCHEDULE_MAX_OPS_PER_CYCLE: usize = 64;
