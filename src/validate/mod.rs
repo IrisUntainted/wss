@@ -85,20 +85,17 @@ fn validate_imports_exports(module: &ModuleInfo) -> anyhow::Result<()> {
 }
 
 fn validate_types(module: &ModuleInfo) -> anyhow::Result<()> {
-    module.types().iter().enumerate().try_for_each(|(i, ty)| {
-        ty.params()
-            .iter()
-            .enumerate()
-            .try_for_each(|(j, v)| validate_valtype(*v, &format!("type[{i}].param[{j}]")))?;
+    for (i, ty) in module.types().iter().enumerate() {
         if ty.results().len() > 1 {
             bail!("multi-value returns not supported (type[{i}])");
         }
-        ty.results()
-            .iter()
-            .enumerate()
-            .try_for_each(|(j, v)| validate_valtype(*v, &format!("type[{i}].result[{j}]")))?;
-        Ok(())
-    })
+        for (kind, slice) in [("param", ty.params()), ("result", ty.results())] {
+            for (j, &v) in slice.iter().enumerate() {
+                validate_valtype(v, &format!("type[{i}].{kind}[{j}]"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_valtype(v: ValType, location: &str) -> anyhow::Result<()> {

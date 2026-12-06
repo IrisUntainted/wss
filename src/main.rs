@@ -66,185 +66,97 @@ struct DumpConfig {
     program: bool,
 }
 
-#[derive(Debug, Parser)]
-#[command(name = "wss")]
-#[command(about = "Transpile WebAssembly into an HTML/CSS runtime")]
-struct Cli {
+macro_rules! cli {
+    (@build [$($acc:tt)*]) => {
+        #[derive(Debug, Parser)]
+        #[command(name = "wss")]
+        #[command(about = "Transpile WebAssembly into an HTML/CSS runtime")]
+        struct Cli { $($acc)* }
+    };
+    (@build [$($acc:tt)*] $(#[$m:meta])* seed $name:ident ($long:literal, $($extra:tt)+); $($rest:tt)*) => {
+        cli!(@build [$($acc)*
+            $(#[$m])*
+            #[arg(long = $long, num_args = 0..=1, default_missing_value = "", require_equals = true, value_name = "SEED", $($extra)+)]
+            $name: Option<OptionalSeed>,
+        ] $($rest)*);
+    };
+    (@build [$($acc:tt)*] $(#[$m:meta])* flag $name:ident ($($arg:tt)+); $($rest:tt)*) => {
+        cli!(@build [$($acc)* $(#[$m])* #[arg($($arg)+, action = ArgAction::SetTrue)] $name: bool,] $($rest)*);
+    };
+    (@build [$($acc:tt)*] $(#[$m:meta])* $name:ident : $ty:ty; $($rest:tt)*) => {
+        cli!(@build [$($acc)* $(#[$m])* $name: $ty,] $($rest)*);
+    };
+    ($($body:tt)*) => { cli!(@build [] $($body)*); };
+}
+
+cli! {
     /// Input WebAssembly file.
-    wasm_file: PathBuf,
+    wasm_file: PathBuf;
     /// Output HTML path.
     #[arg(short, long, default_value = "a.html")]
-    output: PathBuf,
+    output: PathBuf;
     /// Runtime linear memory cap in bytes (max: 65536, 0 = use global 0 SP).
     #[arg(long = "memory-bytes", default_value_t = DEFAULT_MEMORY_BYTES_CAP)]
-    memory_bytes: u32,
+    memory_bytes: u32;
     /// Runtime callstack cap in 16-bit slots.
     #[arg(long = "stack-slots", default_value_t = DEFAULT_CALLSTACK_SLOTS_CAP)]
-    stack_slots: usize,
+    stack_slots: usize;
     /// Enable JS-based clock stepping.
-    #[arg(
-        long = "js-clock",
-        action = ArgAction::SetTrue,
-        conflicts_with = "no_js_clock"
-    )]
-    js_clock: bool,
+    flag js_clock (long = "js-clock", conflicts_with = "no_js_clock");
     /// Disable JS-based clock stepping.
-    #[arg(
-        long = "no-js-clock",
-        action = ArgAction::SetTrue,
-        conflicts_with = "js_clock"
-    )]
-    no_js_clock: bool,
+    flag no_js_clock (long = "no-js-clock", conflicts_with = "js_clock");
     /// Enable JS coprocessor for div/rem and bitwise builtins.
-    #[arg(
-        long = "js-coprocessor",
-        action = ArgAction::SetTrue,
-        conflicts_with = "no_js_clock"
-    )]
-    js_coprocessor: bool,
+    flag js_coprocessor (long = "js-coprocessor", conflicts_with = "no_js_clock");
     /// Enable JS clock debugger popup with speed controls and step execution.
-    #[arg(
-        long = "js-clock-debugger",
-        action = ArgAction::SetTrue,
-        conflicts_with = "no_js_clock"
-    )]
-    js_clock_debugger: bool,
+    flag js_clock_debugger (long = "js-clock-debugger", conflicts_with = "no_js_clock");
     /// Permute the program counter labels assigned by the scheduler.
-    #[arg(
-        long = "randomize-pc",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with_all = ["js_clock_debugger", "sparse_pc"]
-    )]
-    randomize_pc: Option<OptionalSeed>,
+    seed randomize_pc ("randomize-pc", conflicts_with_all = ["js_clock_debugger", "sparse_pc"]);
     /// Sample PC labels uniformly from the full 16-bit space.
-    #[arg(
-        long = "sparse-pc",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    sparse_pc: Option<OptionalSeed>,
+    seed sparse_pc ("sparse-pc", conflicts_with = "js_clock_debugger");
     /// Rename CSS custom properties to short identifiers and alphabetise decls.
-    #[arg(
-        long = "minify-vars",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    minify_vars: Option<OptionalSeed>,
+    seed minify_vars ("minify-vars", conflicts_with = "js_clock_debugger");
     /// Shuffle mutually exclusive `if()` arms.
-    #[arg(
-        long = "shuffle-arms",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    shuffle_arms: Option<OptionalSeed>,
+    seed shuffle_arms ("shuffle-arms", conflicts_with = "js_clock_debugger");
     /// Reorder operands of commutative CSS operations.
-    #[arg(
-        long = "shuffle-ops",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    shuffle_ops: Option<OptionalSeed>,
+    seed shuffle_ops ("shuffle-ops", conflicts_with = "js_clock_debugger");
     /// Permute `@property` and `@function` definitions.
-    #[arg(
-        long = "shuffle-at-rules",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    shuffle_at_rules: Option<OptionalSeed>,
+    seed shuffle_at_rules ("shuffle-at-rules", conflicts_with = "js_clock_debugger");
     /// Add decoy integer fallbacks to `var()` references.
-    #[arg(
-        long = "decoy-fallbacks",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    decoy_fallbacks: Option<OptionalSeed>,
+    seed decoy_fallbacks ("decoy-fallbacks", conflicts_with = "js_clock_debugger");
     /// Inject unreachable decoy arms into LUT `@function` definitions.
-    #[arg(
-        long = "decoy-arms",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    decoy_arms: Option<OptionalSeed>,
+    seed decoy_arms ("decoy-arms", conflicts_with = "js_clock_debugger");
     /// Minify embedded `<script>` blocks.
-    #[arg(
-        long = "minify-js",
-        action = ArgAction::SetTrue,
-        conflicts_with = "js_clock_debugger"
-    )]
-    minify_js: bool,
+    flag minify_js (long = "minify-js", conflicts_with = "js_clock_debugger");
     /// Split PC-keyed `if()` chains into helper decls (`--__{N}`).
-    #[arg(
-        long = "split-pc",
-        num_args = 0..=1,
-        default_missing_value = "",
-        require_equals = true,
-        value_name = "SEED",
-        conflicts_with = "js_clock_debugger"
-    )]
-    split_pc: Option<OptionalSeed>,
+    seed split_pc ("split-pc", conflicts_with = "js_clock_debugger");
     /// Max total physical regs (including reserved r0-r3) after register allocation.
     #[arg(long = "max-phys-regs", default_value_t = DEFAULT_MAX_PHYS_REGS)]
-    max_phys_regs: u16,
+    max_phys_regs: u16;
     /// Skip embedding the invoking compile command as an HTML comment at the top of the artifact.
-    #[arg(long = "no-embed-compile-command", action = ArgAction::SetTrue)]
-    no_embed_compile_command: bool,
+    flag no_embed_compile_command (long = "no-embed-compile-command");
     /// Also write the memory cell layout as JSON (for test harnesses).
     #[arg(long = "memory-layout", conflicts_with = "minify_vars")]
-    memory_layout: Option<PathBuf>,
+    memory_layout: Option<PathBuf>;
     /// Disable memory and callstack visualizers in the emitted runtime.
-    #[arg(long = "no-visualizers", action = ArgAction::SetTrue)]
-    no_visualizers: bool,
+    flag no_visualizers (long = "no-visualizers");
     /// Skip the linear-memory bounds check; OOB accesses become silent.
-    #[arg(long = "no-memory-trap", action = ArgAction::SetTrue)]
-    no_memory_trap: bool,
+    flag no_memory_trap (long = "no-memory-trap");
     /// Skip the callstack-overflow check; pushes past the cap wrap silently.
-    #[arg(long = "no-callstack-trap", action = ArgAction::SetTrue)]
-    no_callstack_trap: bool,
+    flag no_callstack_trap (long = "no-callstack-trap");
     /// Drop the PC / SP / G0 indicator panel.
-    #[arg(long = "no-indicators", action = ArgAction::SetTrue)]
-    no_indicators: bool,
+    flag no_indicators (long = "no-indicators");
     /// Dump all compiler stages to stdout.
-    #[arg(long, action = ArgAction::SetTrue)]
-    dump_all: bool,
+    flag dump_all (long);
     /// Dump parsed AST to stdout.
-    #[arg(long, action = ArgAction::SetTrue)]
-    dump_ast: bool,
+    flag dump_ast (long);
     /// Dump lowered IR to stdout.
-    #[arg(long, action = ArgAction::SetTrue)]
-    dump_ir: bool,
+    flag dump_ir (long);
     /// Dump pre-optimization IR8 to stdout.
-    #[arg(long, action = ArgAction::SetTrue)]
-    dump_ir8: bool,
+    flag dump_ir8 (long);
     /// Dump post-optimization IR8 to stdout.
-    #[arg(long, action = ArgAction::SetTrue)]
-    dump_ir8_opt: bool,
+    flag dump_ir8_opt (long);
     /// Dump scheduled program to stdout.
-    #[arg(long, action = ArgAction::SetTrue)]
-    dump_program: bool,
+    flag dump_program (long);
 }
 
 impl Cli {
@@ -260,6 +172,13 @@ impl Cli {
             ir8_opt: self.dump_all || self.dump_ir8_opt,
             program: self.dump_all || self.dump_program,
         }
+    }
+}
+
+fn dump_stage(enabled: bool, label: &str, f: impl FnOnce() -> String) {
+    if enabled {
+        println!("\n--- {label} ---\n");
+        print!("{}", f());
     }
 }
 
@@ -290,18 +209,10 @@ fn main() -> Result<()> {
     validate(&module_info, &wasm_bytes)?;
 
     let module = parse_module(module_info, &wasm_bytes)?;
-
-    if dump.ast {
-        println!("\n--- AST ---\n");
-        print!("{}", print_module_ast(&module));
-    }
+    dump_stage(dump.ast, "AST", || print_module_ast(&module));
 
     let module = lower_module(module)?;
-
-    if dump.ir {
-        println!("\n--- IR ---\n");
-        print!("{}", print_module_ir(&module));
-    }
+    dump_stage(dump.ir, "IR", || print_module_ir(&module));
 
     let mut ir8 = lower8_module_with_config(
         &module,
@@ -310,18 +221,10 @@ fn main() -> Result<()> {
             js_coprocessor: args.js_coprocessor,
         },
     )?;
-
-    if dump.ir8 {
-        println!("\n--- IR8 ---\n");
-        print!("{}", print_ir8_program(&ir8));
-    }
+    dump_stage(dump.ir8, "IR8", || print_ir8_program(&ir8));
 
     opt8::run(&mut ir8);
-
-    if dump.ir8_opt {
-        println!("\n--- IR8 (opt) ---\n");
-        print!("{}", print_ir8_program(&ir8));
-    }
+    dump_stage(dump.ir8_opt, "IR8 (opt)", || print_ir8_program(&ir8));
 
     let mut ir8 = regalloc(ir8, args.max_phys_regs)?;
     schedule(&mut ir8)?;
@@ -339,10 +242,7 @@ fn main() -> Result<()> {
         dirty::randomize::sparsify_pcs(&mut ir8, seed)?;
     }
 
-    if dump.program {
-        println!("\n--- Program ---\n");
-        print!("{}", print_program(&ir8));
-    }
+    dump_stage(dump.program, "Program", || print_program(&ir8));
 
     let html = if let Some(path) = &args.memory_layout {
         let (html, layout) = emit_program_with_memory_layout(&ir8, emit_config)?;
@@ -353,26 +253,60 @@ fn main() -> Result<()> {
         emit_program(&ir8, emit_config)?
     };
     let mut page = page::Page::from_html(&html);
-    if let Some(seed) = take("split-pc", args.split_pc, 0x5912_5912) {
-        dirty::minify::split_pc_branches(&mut page, seed);
-    }
-    if let Some(seed) = take("minify-vars", args.minify_vars, 0xC0FFEE) {
-        dirty::minify::minify(&mut page, seed);
-    }
-    if let Some(seed) = take("shuffle-arms", args.shuffle_arms, 0xBADF00D) {
-        dirty::minify::shuffle_arms_in_styles(&mut page, seed);
-    }
-    if let Some(seed) = take("shuffle-ops", args.shuffle_ops, 0xFEEDFACE) {
-        dirty::minify::shuffle_commutative_ops(&mut page, seed);
-    }
-    if let Some(seed) = take("shuffle-at-rules", args.shuffle_at_rules, 0xD15EA5E) {
-        dirty::minify::shuffle_at_rule_order(&mut page, seed);
-    }
-    if let Some(seed) = take("decoy-fallbacks", args.decoy_fallbacks, 0xDEC0_FA11) {
-        dirty::minify::inject_var_fallbacks(&mut page, seed);
-    }
-    if let Some(seed) = take("decoy-arms", args.decoy_arms, 0xBADC_0DE0) {
-        dirty::minify::inject_lut_decoy_arms(&mut page, seed);
+    type PagePass = (
+        &'static str,
+        Option<OptionalSeed>,
+        u64,
+        fn(&mut page::Page, u64),
+    );
+    let page_passes: [PagePass; 7] = [
+        (
+            "split-pc",
+            args.split_pc,
+            0x5912_5912,
+            dirty::minify::split_pc_branches,
+        ),
+        (
+            "minify-vars",
+            args.minify_vars,
+            0xC0FFEE,
+            dirty::minify::minify,
+        ),
+        (
+            "shuffle-arms",
+            args.shuffle_arms,
+            0xBADF00D,
+            dirty::minify::shuffle_arms_in_styles,
+        ),
+        (
+            "shuffle-ops",
+            args.shuffle_ops,
+            0xFEEDFACE,
+            dirty::minify::shuffle_commutative_ops,
+        ),
+        (
+            "shuffle-at-rules",
+            args.shuffle_at_rules,
+            0xD15EA5E,
+            dirty::minify::shuffle_at_rule_order,
+        ),
+        (
+            "decoy-fallbacks",
+            args.decoy_fallbacks,
+            0xDEC0_FA11,
+            dirty::minify::inject_var_fallbacks,
+        ),
+        (
+            "decoy-arms",
+            args.decoy_arms,
+            0xBADC_0DE0,
+            dirty::minify::inject_lut_decoy_arms,
+        ),
+    ];
+    for (name, slot, fallback, f) in page_passes {
+        if let Some(seed) = take(name, slot, fallback) {
+            f(&mut page, seed);
+        }
     }
     if args.minify_js {
         dirty::minify::minify_embedded_js(&mut page);
@@ -455,47 +389,37 @@ mod tests {
         assert!(!args.js_clock_enabled());
     }
 
+    fn assert_conflict(flags: &[&str]) {
+        let argv = ["wss", "input.wasm"]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let err = Cli::try_parse_from(argv).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
     #[test]
     fn js_coprocessor_conflicts_with_no_js_clock() {
-        let err = Cli::try_parse_from(["wss", "input.wasm", "--no-js-clock", "--js-coprocessor"])
-            .expect_err("parse should fail");
-
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_conflict(&["--no-js-clock", "--js-coprocessor"]);
     }
 
     #[test]
     fn js_clock_debugger_conflicts_with_no_js_clock() {
-        let err =
-            Cli::try_parse_from(["wss", "input.wasm", "--no-js-clock", "--js-clock-debugger"])
-                .expect_err("parse should fail");
-
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_conflict(&["--no-js-clock", "--js-clock-debugger"]);
     }
 
     #[test]
     fn js_clock_conflicts_with_no_js_clock() {
-        let err = Cli::try_parse_from(["wss", "input.wasm", "--js-clock", "--no-js-clock"])
-            .expect_err("parse should fail");
-
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_conflict(&["--js-clock", "--no-js-clock"]);
     }
 
     #[test]
     fn randomize_pc_conflicts_with_js_clock_debugger() {
-        let err =
-            Cli::try_parse_from(["wss", "input.wasm", "--randomize-pc", "--js-clock-debugger"])
-                .expect_err("parse should fail");
-
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_conflict(&["--randomize-pc", "--js-clock-debugger"]);
     }
 
     #[test]
     fn minify_vars_conflicts_with_js_clock_debugger() {
-        let err =
-            Cli::try_parse_from(["wss", "input.wasm", "--minify-vars", "--js-clock-debugger"])
-                .expect_err("parse should fail");
-
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_conflict(&["--minify-vars", "--js-clock-debugger"]);
     }
 
     #[test]

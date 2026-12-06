@@ -75,7 +75,7 @@ fn remap_block_target(target: &mut BlockId, remap: &HashMap<BlockId, BlockId>) {
 
 fn remap_terminator_block_targets(term: &mut Terminator, remap: &HashMap<BlockId, BlockId>) {
     match term {
-        Terminator::Goto(target) => remap_block_target(target, remap),
+        Terminator::Goto(t) => remap_block_target(t, remap),
         Terminator::Branch {
             if_true, if_false, ..
         } => {
@@ -87,14 +87,10 @@ fn remap_terminator_block_targets(term: &mut Terminator, remap: &HashMap<BlockId
         } => {
             targets
                 .iter_mut()
-                .for_each(|target| remap_block_target(target, remap));
+                .for_each(|t| remap_block_target(t, remap));
             remap_block_target(default, remap);
         }
-        Terminator::TailCall { .. }
-        | Terminator::TailCallIndirect { .. }
-        | Terminator::Return(_)
-        | Terminator::Unreachable
-        | Terminator::UncaughtExit => {}
+        _ => {}
     }
 }
 
@@ -211,20 +207,6 @@ fn remap_refs<'a>(
 
 fn remap_inst_refs(inst: &mut Inst, remap: &HashMap<IrNode, IrNode>) -> anyhow::Result<()> {
     match inst {
-        Inst::I32Const(_)
-        | Inst::I64Const(_)
-        | Inst::LocalGet(_)
-        | Inst::GlobalGet(_)
-        | Inst::MemorySize
-        | Inst::TableSize(_)
-        | Inst::Getchar { .. }
-        | Inst::Random
-        | Inst::Drop
-        | Inst::ExcSet { .. }
-        | Inst::ExcClear
-        | Inst::ExcFlagGet
-        | Inst::ExcTagGet
-        | Inst::ExcPayloadGet => {}
         Inst::LocalSet(_, v)
         | Inst::LocalTee(_, v)
         | Inst::GlobalSet(_, v)
@@ -236,23 +218,19 @@ fn remap_inst_refs(inst: &mut Inst, remap: &HashMap<IrNode, IrNode>) -> anyhow::
         | Inst::Compare { lhs: l, rhs: r, .. }
         | Inst::Store {
             addr: l, val: r, ..
-        } => {
-            remap_ref(l, remap)?;
-            remap_ref(r, remap)?;
-        }
+        } => remap_refs([l, r], remap)?,
         Inst::Select {
             cond,
             if_true,
             if_false,
             ..
-        } => {
-            remap_refs([cond, if_true, if_false], remap)?;
-        }
+        } => remap_refs([cond, if_true, if_false], remap)?,
         Inst::Call { args, .. } => remap_refs(args.iter_mut(), remap)?,
         Inst::CallIndirect { index, args, .. } => {
             remap_ref(index, remap)?;
             remap_refs(args.iter_mut(), remap)?;
         }
+        _ => {}
     }
     Ok(())
 }
@@ -262,17 +240,15 @@ fn remap_terminator_refs(
     remap: &HashMap<IrNode, IrNode>,
 ) -> anyhow::Result<()> {
     match term {
-        Terminator::Goto(_) | Terminator::Unreachable | Terminator::UncaughtExit => {}
-        Terminator::Branch { cond, .. } | Terminator::Switch { index: cond, .. } => {
-            remap_ref(cond, remap)?;
-        }
+        Terminator::Branch { cond, .. }
+        | Terminator::Switch { index: cond, .. }
+        | Terminator::Return(Some(cond)) => remap_ref(cond, remap)?,
         Terminator::TailCall { args, .. } => remap_refs(args.iter_mut(), remap)?,
         Terminator::TailCallIndirect { index, args, .. } => {
             remap_ref(index, remap)?;
             remap_refs(args.iter_mut(), remap)?;
         }
-        Terminator::Return(Some(v)) => remap_ref(v, remap)?,
-        Terminator::Return(None) => {}
+        _ => {}
     }
     Ok(())
 }
@@ -392,7 +368,23 @@ fn map_ast_args(args: &[crate::ast::AstRef], ref_map: &[IrNode]) -> Vec<IrNode> 
     args.iter().map(|&a| ref_map[a.index()]).collect()
 }
 
+fn lower_scoped(ctx: &mut LowerCtx, label: BlockId, body: &[Node]) -> anyhow::Result<()> {
+    ctx.builder.label_stack.push(label);
+    lower_block_nodes(body, ctx)?;
+    ctx.builder.label_stack.pop();
+    Ok(())
+}
+
+fn goto_eh_handler(ctx: &mut LowerCtx, msg: &'static str) -> anyhow::Result<()> {
+    let handler = ctx.builder.eh_stack.last().copied().context(msg)?;
+    let after = ctx.builder.alloc_block();
+    ctx.builder
+        .finish_and_switch(Terminator::Goto(handler), after);
+    Ok(())
+}
+
 fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Result<()> {
+    let r = |a: crate::ast::AstRef| ref_map[a.index()];
     match node {
         Node::I32Const(v) => {
             ctx.builder.push(Inst::I32Const(*v));
@@ -403,8 +395,8 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
         Node::LocalGet(l) => {
             ctx.builder.push(Inst::LocalGet(*l));
         }
-        Node::LocalTee(l, r) => {
-            ctx.builder.push(Inst::LocalTee(*l, ref_map[r.index()]));
+        Node::LocalTee(l, v) => {
+            ctx.builder.push(Inst::LocalTee(*l, r(*v)));
         }
         Node::GlobalGet(g) => {
             ctx.builder.push(Inst::GlobalGet(*g));
@@ -419,23 +411,23 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             ctx.builder.push(Inst::Unary {
                 op: *op,
                 ty: *ty,
-                val: ref_map[val.index()],
+                val: r(*val),
             });
         }
         Node::Binary { op, ty, lhs, rhs } => {
             ctx.builder.push(Inst::Binary {
                 op: *op,
                 ty: *ty,
-                lhs: ref_map[lhs.index()],
-                rhs: ref_map[rhs.index()],
+                lhs: r(*lhs),
+                rhs: r(*rhs),
             });
         }
         Node::Compare { op, ty, lhs, rhs } => {
             ctx.builder.push(Inst::Compare {
                 op: *op,
                 ty: *ty,
-                lhs: ref_map[lhs.index()],
-                rhs: ref_map[rhs.index()],
+                lhs: r(*lhs),
+                rhs: r(*rhs),
             });
         }
         Node::Select {
@@ -446,9 +438,9 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
         } => {
             ctx.builder.push(Inst::Select {
                 ty: *ty,
-                cond: ref_map[cond.index()],
-                if_true: ref_map[then_val.index()],
-                if_false: ref_map[else_val.index()],
+                cond: r(*cond),
+                if_true: r(*then_val),
+                if_false: r(*else_val),
             });
         }
         Node::Load {
@@ -463,12 +455,12 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
                 size: *size as u8,
                 signed: *signed,
                 offset: *offset as u32,
-                addr: ref_map[address.index()],
+                addr: r(*address),
             });
         }
         Node::Call(func, args) => {
             let host_inst = ctx.module.host_fn(*func).map(|host_fn| match host_fn {
-                HostFn::Putchar => Inst::Putchar(ref_map[args[0].index()]),
+                HostFn::Putchar => Inst::Putchar(r(args[0])),
                 HostFn::Getchar => Inst::Getchar { blocking: true },
                 HostFn::TryGetchar => Inst::Getchar { blocking: false },
                 HostFn::Rand => Inst::Random,
@@ -492,7 +484,7 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             let call_ref = ctx.builder.push(Inst::CallIndirect {
                 type_index: *type_index,
                 table_index: *table_index,
-                index: ref_map[index.index()],
+                index: r(*index),
                 args: map_ast_args(args, ref_map),
             });
             emit_post_call_check(ctx, call_ref);
@@ -500,11 +492,11 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
         Node::Drop(_) => {
             ctx.builder.push(Inst::Drop);
         }
-        Node::LocalSet(l, r) => {
-            ctx.builder.push(Inst::LocalSet(*l, ref_map[r.index()]));
+        Node::LocalSet(l, v) => {
+            ctx.builder.push(Inst::LocalSet(*l, r(*v)));
         }
-        Node::GlobalSet(g, r) => {
-            ctx.builder.push(Inst::GlobalSet(*g, ref_map[r.index()]));
+        Node::GlobalSet(g, v) => {
+            ctx.builder.push(Inst::GlobalSet(*g, r(*v)));
         }
         Node::Store {
             ty,
@@ -517,84 +509,68 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
                 ty: *ty,
                 size: *size as u8,
                 offset: *offset as u32,
-                val: ref_map[value.index()],
-                addr: ref_map[address.index()],
+                val: r(*value),
+                addr: r(*address),
             });
         }
         Node::Return(val) => {
             let after = ctx.builder.alloc_block();
-            let return_ref = val.map(|r| ref_map[r.index()]);
-            if let Some(tail) = maybe_fuse_tail_call(ctx, return_ref)? {
-                ctx.builder.finish_and_switch(tail, after);
-                return Ok(());
-            }
-            ctx.builder
-                .finish_and_switch(Terminator::Return(return_ref), after);
+            let return_ref = val.map(r);
+            let term =
+                maybe_fuse_tail_call(ctx, return_ref)?.unwrap_or(Terminator::Return(return_ref));
+            ctx.builder.finish_and_switch(term, after);
         }
         Node::Unreachable => {
             let after = ctx.builder.alloc_block();
             ctx.builder
                 .finish_and_switch(Terminator::Unreachable, after);
         }
-
         Node::Block(body) => {
-            let builder = &mut ctx.builder;
-            let body_id = builder.alloc_block();
-            let end_id = builder.alloc_block();
-            builder.finish_and_switch(Terminator::Goto(body_id), body_id);
-            builder.label_stack.push(end_id);
-            lower_block_nodes(body, ctx)?;
-            ctx.builder.label_stack.pop();
+            let body_id = ctx.builder.alloc_block();
+            let end_id = ctx.builder.alloc_block();
+            ctx.builder
+                .finish_and_switch(Terminator::Goto(body_id), body_id);
+            lower_scoped(ctx, end_id, body)?;
             ctx.builder
                 .finish_and_switch(Terminator::Goto(end_id), end_id);
         }
         Node::Loop(body) => {
-            let builder = &mut ctx.builder;
-            let loop_id = builder.alloc_block();
-            let end_id = builder.alloc_block();
-            builder.finish_and_switch(Terminator::Goto(loop_id), loop_id);
-            builder.label_stack.push(loop_id);
-            lower_block_nodes(body, ctx)?;
-            ctx.builder.label_stack.pop();
-            let term = if ctx.builder.curr_blk_insts.is_empty() {
-                Terminator::Goto(end_id)
+            let loop_id = ctx.builder.alloc_block();
+            let end_id = ctx.builder.alloc_block();
+            ctx.builder
+                .finish_and_switch(Terminator::Goto(loop_id), loop_id);
+            lower_scoped(ctx, loop_id, body)?;
+            let target = if ctx.builder.curr_blk_insts.is_empty() {
+                end_id
             } else {
-                Terminator::Goto(loop_id)
+                loop_id
             };
-            ctx.builder.finish_and_switch(term, end_id);
+            ctx.builder
+                .finish_and_switch(Terminator::Goto(target), end_id);
         }
         Node::If {
             cond,
             then_body,
             else_body,
         } => {
-            let builder = &mut ctx.builder;
-            let then_id = builder.alloc_block();
-            let else_id = builder.alloc_block();
-            let end_id = builder.alloc_block();
-
-            builder.finish_and_switch(
+            let then_id = ctx.builder.alloc_block();
+            let else_id = ctx.builder.alloc_block();
+            let end_id = ctx.builder.alloc_block();
+            ctx.builder.finish_and_switch(
                 Terminator::Branch {
-                    cond: ref_map[cond.index()],
+                    cond: r(*cond),
                     if_true: then_id,
                     if_false: else_id,
                 },
                 then_id,
             );
-
-            builder.label_stack.push(end_id);
-            lower_block_nodes(then_body, ctx)?;
-            let builder = &mut ctx.builder;
-            builder.label_stack.pop();
-            builder.finish_and_switch(Terminator::Goto(end_id), else_id);
-
-            builder.label_stack.push(end_id);
-            lower_block_nodes(else_body, ctx)?;
-            ctx.builder.label_stack.pop();
+            lower_scoped(ctx, end_id, then_body)?;
+            ctx.builder
+                .finish_and_switch(Terminator::Goto(end_id), else_id);
+            lower_scoped(ctx, end_id, else_body)?;
             ctx.builder
                 .finish_and_switch(Terminator::Goto(end_id), end_id);
         }
-
         Node::Br(depth) => {
             let target = ctx.resolve_depth(*depth)?;
             let after = ctx.builder.alloc_block();
@@ -606,7 +582,7 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             let fallthrough = ctx.builder.alloc_block();
             ctx.builder.finish_and_switch(
                 Terminator::Branch {
-                    cond: ref_map[cond.index()],
+                    cond: r(*cond),
                     if_true: target,
                     if_false: fallthrough,
                 },
@@ -614,7 +590,7 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             );
         }
         Node::BrTable(targets, default, index) => {
-            let target_ids: Vec<BlockId> = targets
+            let target_ids = targets
                 .iter()
                 .map(|d| ctx.resolve_depth(*d))
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -622,7 +598,7 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             let after = ctx.builder.alloc_block();
             ctx.builder.finish_and_switch(
                 Terminator::Switch {
-                    index: ref_map[index.index()],
+                    index: r(*index),
                     targets: target_ids,
                     default: default_id,
                 },
@@ -634,24 +610,13 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             catches,
             catch_all,
             delegate,
-        } => {
-            lower_try(ctx, body, catches, catch_all.as_deref(), *delegate)?;
-        }
+        } => lower_try(ctx, body, catches, catch_all.as_deref(), *delegate)?,
         Node::Throw { tag, arg } => {
             if let Some(arg_ref) = arg {
-                let val = ref_map[arg_ref.index()];
-                ctx.builder.push(Inst::ExcPayloadSet(val));
+                ctx.builder.push(Inst::ExcPayloadSet(r(*arg_ref)));
             }
             ctx.builder.push(Inst::ExcSet { tag_index: *tag });
-            let handler = ctx
-                .builder
-                .eh_stack
-                .last()
-                .copied()
-                .context("throw outside exception handler scope")?;
-            let after = ctx.builder.alloc_block();
-            ctx.builder
-                .finish_and_switch(Terminator::Goto(handler), after);
+            goto_eh_handler(ctx, "throw outside exception handler scope")?;
         }
         Node::ExcPayloadGet => {
             ctx.builder.push(Inst::ExcPayloadGet);
@@ -660,24 +625,15 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
             if *depth != 0 {
                 anyhow::bail!("rethrow with depth > 0 not supported (got depth {})", depth);
             }
-            let tag_idx = ctx
+            let tag_index = ctx
                 .builder
                 .catch_tag_stack
                 .last()
                 .copied()
-                .context("rethrow outside exception handler scope")?;
-            let tag_index = tag_idx
+                .context("rethrow outside exception handler scope")?
                 .context("rethrow from catch_all is not supported (no static tag to re-raise)")?;
             ctx.builder.push(Inst::ExcSet { tag_index });
-            let handler = ctx
-                .builder
-                .eh_stack
-                .last()
-                .copied()
-                .context("rethrow outside exception handler scope")?;
-            let after = ctx.builder.alloc_block();
-            ctx.builder
-                .finish_and_switch(Terminator::Goto(handler), after);
+            goto_eh_handler(ctx, "rethrow outside exception handler scope")?;
         }
     }
     Ok(())
@@ -687,9 +643,8 @@ fn emit_post_call_check(ctx: &mut LowerCtx, call_ref: IrNode) {
     if !ctx.uses_eh {
         return;
     }
-    let handler = match ctx.builder.eh_stack.last().copied() {
-        Some(h) => h,
-        None => return,
+    let Some(handler) = ctx.builder.eh_stack.last().copied() else {
+        return;
     };
     let flag = ctx.builder.push(Inst::ExcFlagGet);
     let continue_block = ctx.builder.alloc_block();
@@ -701,9 +656,24 @@ fn emit_post_call_check(ctx: &mut LowerCtx, call_ref: IrNode) {
         },
         continue_block,
     );
-    // Preserve the call's ref as this AST node's produced value; the
-    // flag-get and branch we just emitted are plumbing, not a value.
     ctx.last_ref_override = Some(call_ref);
+}
+
+fn lower_catch_clause(
+    ctx: &mut LowerCtx,
+    block: BlockId,
+    tag: Option<u32>,
+    body: &[Node],
+    merge_block: BlockId,
+) -> anyhow::Result<()> {
+    ctx.builder.switch_to_block(block);
+    ctx.builder.push(Inst::ExcClear);
+    ctx.builder.catch_tag_stack.push(tag);
+    lower_scoped(ctx, merge_block, body)?;
+    ctx.builder.catch_tag_stack.pop();
+    ctx.builder
+        .finish_and_switch(Terminator::Goto(merge_block), merge_block);
+    Ok(())
 }
 
 fn lower_try(
@@ -713,9 +683,6 @@ fn lower_try(
     catch_all: Option<&[Node]>,
     delegate: Option<u32>,
 ) -> anyhow::Result<()> {
-    // Delegate: body's exceptions skip local catches and go straight to
-    // the handler at the given label depth. The current lowering only
-    // supports depth 0 (the immediately enclosing scope's handler).
     if let Some(depth) = delegate {
         if depth != 0 {
             anyhow::bail!(
@@ -727,9 +694,7 @@ fn lower_try(
         let merge_block = ctx.builder.alloc_block();
         ctx.builder
             .finish_and_switch(Terminator::Goto(body_block), body_block);
-        ctx.builder.label_stack.push(merge_block);
-        lower_block_nodes(body, ctx)?;
-        ctx.builder.label_stack.pop();
+        lower_scoped(ctx, merge_block, body)?;
         ctx.builder
             .finish_and_switch(Terminator::Goto(merge_block), merge_block);
         return Ok(());
@@ -742,20 +707,17 @@ fn lower_try(
     let catch_blocks: Vec<BlockId> = (0..catches.len())
         .map(|_| ctx.builder.alloc_block())
         .collect();
-    let catch_all_block = catch_all.as_ref().map(|_| ctx.builder.alloc_block());
+    let catch_all_block = catch_all.map(|_| ctx.builder.alloc_block());
 
     ctx.builder
         .finish_and_switch(Terminator::Goto(body_block), body_block);
-    ctx.builder.label_stack.push(merge_block);
     ctx.builder.eh_stack.push(dispatch_block);
-    lower_block_nodes(body, ctx)?;
+    lower_scoped(ctx, merge_block, body)?;
     let popped = ctx.builder.eh_stack.pop();
     debug_assert_eq!(popped, Some(dispatch_block));
-    ctx.builder.label_stack.pop();
     ctx.builder
         .finish_and_switch(Terminator::Goto(merge_block), dispatch_block);
 
-    // Dispatch: test current exc_tag against each catch's tag_index.
     for (i, catch) in catches.iter().enumerate() {
         let tag = ctx.builder.push(Inst::ExcTagGet);
         let expected = ctx.builder.push(Inst::I32Const(catch.tag_index as i32));
@@ -779,7 +741,6 @@ fn lower_try(
     ctx.builder
         .finish_and_switch(Terminator::Goto(dispatch_tail), uncaught_forward_block);
 
-    // Uncaught forward: no catch matched; propagate to outer handler.
     let outer_handler = ctx
         .builder
         .eh_stack
@@ -789,48 +750,31 @@ fn lower_try(
     ctx.builder
         .finish_and_switch(Terminator::Goto(outer_handler), merge_block);
 
-    // Catch bodies.
     for (i, catch) in catches.iter().enumerate() {
-        ctx.builder.switch_to_block(catch_blocks[i]);
-        ctx.builder.push(Inst::ExcClear);
-        ctx.builder.label_stack.push(merge_block);
-        ctx.builder.catch_tag_stack.push(Some(catch.tag_index));
-        lower_block_nodes(&catch.body, ctx)?;
-        ctx.builder.catch_tag_stack.pop();
-        ctx.builder.label_stack.pop();
-        ctx.builder
-            .finish_and_switch(Terminator::Goto(merge_block), merge_block);
+        lower_catch_clause(
+            ctx,
+            catch_blocks[i],
+            Some(catch.tag_index),
+            &catch.body,
+            merge_block,
+        )?;
     }
-
-    // Catch-all body.
     if let (Some(catch_all_body), Some(catch_all_id)) = (catch_all, catch_all_block) {
-        ctx.builder.switch_to_block(catch_all_id);
-        ctx.builder.push(Inst::ExcClear);
-        ctx.builder.label_stack.push(merge_block);
-        ctx.builder.catch_tag_stack.push(None);
-        lower_block_nodes(catch_all_body, ctx)?;
-        ctx.builder.catch_tag_stack.pop();
-        ctx.builder.label_stack.pop();
-        ctx.builder
-            .finish_and_switch(Terminator::Goto(merge_block), merge_block);
+        lower_catch_clause(ctx, catch_all_id, None, catch_all_body, merge_block)?;
     }
-
-    // Subsequent nodes continue in merge_block (switched into above).
     Ok(())
 }
 
-fn call_returns_void(module: &AstModule, func: u32) -> anyhow::Result<bool> {
-    let sig = module
-        .func_type_at(func)
-        .with_context(|| format!("tail-call fusion: function index {} out of bounds", func))?;
-    Ok(sig.results().is_empty())
-}
-
-fn call_indirect_returns_void(module: &AstModule, type_index: u32) -> anyhow::Result<bool> {
-    let sig = module
-        .type_at(type_index)
-        .with_context(|| format!("tail-call fusion: type index {} out of bounds", type_index))?;
-    Ok(sig.results().is_empty())
+fn should_fuse_tail(
+    return_ref: Option<IrNode>,
+    last_inst_ref: IrNode,
+    sig: Option<&crate::module::FuncType>,
+    err: impl FnOnce() -> String,
+) -> anyhow::Result<bool> {
+    match return_ref {
+        Some(ret) => Ok(ret == last_inst_ref),
+        None => Ok(sig.with_context(err)?.results().is_empty()),
+    }
 }
 
 fn maybe_fuse_tail_call(
@@ -842,40 +786,37 @@ fn maybe_fuse_tail_call(
     }
     let last_inst_ref = ctx.builder.next_ref.saturating_sub(1);
     let tail = match ctx.builder.curr_blk_insts.last() {
-        Some(Inst::Call { func, args }) => {
-            let should_fuse = match return_ref {
-                Some(ret) => ret == last_inst_ref,
-                None => call_returns_void(ctx.module, *func)?,
-            };
-            if should_fuse {
-                Some(Terminator::TailCall {
-                    func: *func,
-                    args: args.clone(),
-                })
-            } else {
-                None
-            }
+        Some(Inst::Call { func, args })
+            if should_fuse_tail(
+                return_ref,
+                last_inst_ref,
+                ctx.module.func_type_at(*func),
+                || format!("tail-call fusion: function index {func} out of bounds"),
+            )? =>
+        {
+            Some(Terminator::TailCall {
+                func: *func,
+                args: args.clone(),
+            })
         }
         Some(Inst::CallIndirect {
             type_index,
             table_index,
             index,
             args,
-        }) => {
-            let should_fuse = match return_ref {
-                Some(ret) => ret == last_inst_ref,
-                None => call_indirect_returns_void(ctx.module, *type_index)?,
-            };
-            if should_fuse {
-                Some(Terminator::TailCallIndirect {
-                    type_index: *type_index,
-                    table_index: *table_index,
-                    index: *index,
-                    args: args.clone(),
-                })
-            } else {
-                None
-            }
+        }) if should_fuse_tail(
+            return_ref,
+            last_inst_ref,
+            ctx.module.type_at(*type_index),
+            || format!("tail-call fusion: type index {type_index} out of bounds"),
+        )? =>
+        {
+            Some(Terminator::TailCallIndirect {
+                type_index: *type_index,
+                table_index: *table_index,
+                index: *index,
+                args: args.clone(),
+            })
         }
         _ => None,
     };
@@ -892,26 +833,6 @@ mod tests {
     use crate::module::{AstFuncBody, AstModule, FuncType, ModuleInfo, TagInfo};
     use wasmparser::ValType;
 
-    fn mk_module_with_tag(
-        types: Vec<FuncType>,
-        functions_ast: Vec<(FuncType, Option<AstFuncBody>)>,
-        tag_type_index: u32,
-    ) -> AstModule {
-        let function_types = functions_ast
-            .iter()
-            .map(|(sig, _)| sig.clone())
-            .collect::<Vec<_>>();
-        let bodies = functions_ast
-            .into_iter()
-            .map(|(_, body)| body)
-            .collect::<Vec<_>>();
-        let mut info = ModuleInfo::default();
-        *info.types_mut() = types;
-        *info.functions_mut() = function_types;
-        info.tags_mut().push(TagInfo::new(tag_type_index));
-        AstModule::new(info, bodies)
-    }
-
     fn mk_sig(params: &[ValType], results: &[ValType]) -> FuncType {
         FuncType::new(
             params.to_vec().into_boxed_slice(),
@@ -919,24 +840,39 @@ mod tests {
         )
     }
 
-    fn mk_module(
+    fn fn_body(locals: Vec<ValType>, insts: Vec<Node>) -> Option<AstFuncBody> {
+        Some(AstFuncBody::new(locals, insts))
+    }
+
+    fn mk_mod(
         entry_export: Option<u32>,
         types: Vec<FuncType>,
-        functions_ast: Vec<(FuncType, Option<AstFuncBody>)>,
+        funcs: Vec<(FuncType, Option<AstFuncBody>)>,
+        tag: Option<u32>,
     ) -> AstModule {
-        let function_types = functions_ast
-            .iter()
-            .map(|(sig, _)| sig.clone())
-            .collect::<Vec<_>>();
-        let bodies = functions_ast
-            .into_iter()
-            .map(|(_, body)| body)
-            .collect::<Vec<_>>();
         let mut info = ModuleInfo::default();
         info.set_entry_export(entry_export);
         *info.types_mut() = types;
-        *info.functions_mut() = function_types;
-        AstModule::new(info, bodies)
+        *info.functions_mut() = funcs.iter().map(|(s, _)| s.clone()).collect();
+        if let Some(t) = tag {
+            info.tags_mut().push(TagInfo::new(t));
+        }
+        AstModule::new(info, funcs.into_iter().map(|(_, b)| b).collect())
+    }
+
+    fn lower_ok(module: &AstModule, idx: u32) -> IrFuncBody {
+        lower_function(module, idx, module.body_at(idx))
+            .expect("lower")
+            .expect("body")
+    }
+
+    fn try_node(body: Vec<Node>, catches: Vec<Catch>, delegate: Option<u32>) -> Node {
+        Node::Try {
+            body,
+            catches,
+            catch_all: None,
+            delegate,
+        }
     }
 
     #[test]
@@ -967,7 +903,6 @@ mod tests {
             },
         ];
         let mut entry = BlockId(0);
-
         remove_dead_blocks(&mut blocks, &mut entry).expect("dead block elimination should succeed");
 
         assert_eq!(blocks.len(), 2);
@@ -991,27 +926,26 @@ mod tests {
 
     #[test]
     fn lower_non_main_call_return_fuses_to_tail_call() {
-        let module = mk_module(
+        let m = mk_mod(
             Some(0),
             vec![],
             vec![
                 (mk_sig(&[ValType::I32], &[ValType::I32]), None),
                 (
                     mk_sig(&[], &[ValType::I32]),
-                    Some(AstFuncBody::new(
+                    fn_body(
                         vec![],
                         vec![
                             Node::I32Const(7),
                             Node::Call(0, vec![AstRef::new(0)]),
                             Node::Return(Some(AstRef::new(1))),
                         ],
-                    )),
+                    ),
                 ),
             ],
+            None,
         );
-
-        let ir = lower_function(&module, 1, module.body_at(1)).expect("lower_function");
-        let body = ir.expect("expected function body");
+        let body = lower_ok(&m, 1);
         assert_eq!(body.blocks().len(), 1);
         let block = &body.blocks()[0];
         assert_eq!(
@@ -1028,14 +962,15 @@ mod tests {
 
     #[test]
     fn lower_non_main_call_indirect_return_fuses_to_tail_call_indirect() {
-        let module = mk_module(
+        let sig = mk_sig(&[ValType::I32], &[ValType::I32]);
+        let m = mk_mod(
             Some(0),
-            vec![mk_sig(&[ValType::I32], &[ValType::I32])],
+            vec![sig.clone()],
             vec![
-                (mk_sig(&[ValType::I32], &[ValType::I32]), None),
+                (sig, None),
                 (
                     mk_sig(&[], &[ValType::I32]),
-                    Some(AstFuncBody::new(
+                    fn_body(
                         vec![],
                         vec![
                             Node::I32Const(7),
@@ -1048,13 +983,12 @@ mod tests {
                             },
                             Node::Return(Some(AstRef::new(2))),
                         ],
-                    )),
+                    ),
                 ),
             ],
+            None,
         );
-
-        let ir = lower_function(&module, 1, module.body_at(1)).expect("lower_function");
-        let body = ir.expect("expected function body");
+        let body = lower_ok(&m, 1);
         assert_eq!(body.blocks().len(), 1);
         let block = &body.blocks()[0];
         assert_eq!(
@@ -1075,23 +1009,19 @@ mod tests {
 
     #[test]
     fn lower_non_main_void_call_return_none_fuses_to_tail_call() {
-        let module = mk_module(
+        let m = mk_mod(
             Some(0),
             vec![],
             vec![
                 (mk_sig(&[], &[]), None),
                 (
                     mk_sig(&[], &[]),
-                    Some(AstFuncBody::new(
-                        vec![],
-                        vec![Node::Call(0, vec![]), Node::Return(None)],
-                    )),
+                    fn_body(vec![], vec![Node::Call(0, vec![]), Node::Return(None)]),
                 ),
             ],
+            None,
         );
-
-        let ir = lower_function(&module, 1, module.body_at(1)).expect("lower_function");
-        let body = ir.expect("expected function body");
+        let body = lower_ok(&m, 1);
         assert_eq!(body.blocks().len(), 1);
         let block = &body.blocks()[0];
         assert!(
@@ -1106,27 +1036,26 @@ mod tests {
 
     #[test]
     fn lower_main_call_return_does_not_fuse_to_tail_call() {
-        let module = mk_module(
+        let m = mk_mod(
             Some(1),
             vec![],
             vec![
                 (mk_sig(&[ValType::I32], &[ValType::I32]), None),
                 (
                     mk_sig(&[], &[ValType::I32]),
-                    Some(AstFuncBody::new(
+                    fn_body(
                         vec![],
                         vec![
                             Node::I32Const(7),
                             Node::Call(0, vec![AstRef::new(0)]),
                             Node::Return(Some(AstRef::new(1))),
                         ],
-                    )),
+                    ),
                 ),
             ],
+            None,
         );
-
-        let ir = lower_function(&module, 1, module.body_at(1)).expect("lower_function");
-        let body = ir.expect("expected function body");
+        let body = lower_ok(&m, 1);
         assert_eq!(body.blocks().len(), 1);
         let block = &body.blocks()[0];
         assert_eq!(
@@ -1143,38 +1072,36 @@ mod tests {
 
     #[test]
     fn lower_binary_and_compare_use_imm_operands_for_i32_const_inputs() {
-        let module = mk_module(
+        let m = mk_mod(
             Some(0),
             vec![],
             vec![(
                 mk_sig(&[ValType::I32], &[ValType::I32]),
-                Some(AstFuncBody::new(
+                fn_body(
                     vec![ValType::I32],
                     vec![
-                        Node::I32Const(10), // 0
-                        Node::LocalGet(0),  // 1
+                        Node::I32Const(10),
+                        Node::LocalGet(0),
                         Node::Binary {
                             op: BinOp::DivU,
                             ty: ValType::I32,
                             lhs: AstRef::new(1),
                             rhs: AstRef::new(0),
-                        }, // 2
+                        },
                         Node::Compare {
                             op: RelOp::Eq,
                             ty: ValType::I32,
                             lhs: AstRef::new(2),
                             rhs: AstRef::new(0),
-                        }, // 3
+                        },
                         Node::Return(Some(AstRef::new(3))),
                     ],
-                )),
+                ),
             )],
+            None,
         );
-
-        let ir = lower_function(&module, 0, module.body_at(0)).expect("lower_function");
-        let body = ir.expect("expected function body");
+        let body = lower_ok(&m, 0);
         let block = &body.blocks()[0];
-
         assert!(matches!(
             block.insts[2],
             Inst::Binary {
@@ -1205,67 +1132,61 @@ mod tests {
 
     #[test]
     fn lower_try_catch_emits_dispatch_and_catch_bodies() {
-        let module = mk_module_with_tag(
-            vec![mk_sig(&[], &[])],
+        let sig = mk_sig(&[], &[]);
+        let m = mk_mod(
+            None,
+            vec![sig.clone()],
             vec![(
-                mk_sig(&[], &[]),
-                Some(AstFuncBody::new(
+                sig,
+                fn_body(
                     vec![],
-                    vec![Node::Try {
-                        body: vec![Node::Throw { tag: 0, arg: None }],
-                        catches: vec![Catch {
+                    vec![try_node(
+                        vec![Node::Throw { tag: 0, arg: None }],
+                        vec![Catch {
                             tag_index: 0,
                             body: vec![],
                         }],
-                        catch_all: None,
-                        delegate: None,
-                    }],
-                )),
+                        None,
+                    )],
+                ),
             )],
-            0,
+            Some(0),
         );
-        let ir = lower_function(&module, 0, module.body_at(0)).expect("lower");
-        let body = ir.expect("body");
-
-        // ExcSet{tag:0} emitted exactly once (for the throw).
+        let body = lower_ok(&m, 0);
         assert_eq!(
             count_inst(&body, |i| matches!(i, Inst::ExcSet { tag_index: 0 })),
             1
         );
-        // ExcTagGet present for dispatch; ExcClear at catch entry.
         assert!(count_inst(&body, |i| matches!(i, Inst::ExcTagGet)) >= 1);
         assert_eq!(count_inst(&body, |i| matches!(i, Inst::ExcClear)), 1);
     }
 
     #[test]
     fn lower_call_inside_try_emits_post_call_exc_flag_check() {
-        let module = mk_module_with_tag(
-            vec![mk_sig(&[], &[])],
+        let sig = mk_sig(&[], &[]);
+        let m = mk_mod(
+            None,
+            vec![sig.clone()],
             vec![
-                (mk_sig(&[], &[]), None),
+                (sig.clone(), None),
                 (
-                    mk_sig(&[], &[]),
-                    Some(AstFuncBody::new(
+                    sig,
+                    fn_body(
                         vec![],
-                        vec![Node::Try {
-                            body: vec![Node::Call(0, vec![])],
-                            catches: vec![Catch {
+                        vec![try_node(
+                            vec![Node::Call(0, vec![])],
+                            vec![Catch {
                                 tag_index: 0,
                                 body: vec![],
                             }],
-                            catch_all: None,
-                            delegate: None,
-                        }],
-                    )),
+                            None,
+                        )],
+                    ),
                 ),
             ],
-            0,
+            Some(0),
         );
-        let ir = lower_function(&module, 1, module.body_at(1)).expect("lower");
-        let body = ir.expect("body");
-
-        // Post-call check: an ExcFlagGet is emitted after the call, and
-        // at least one Branch uses it as its condition.
+        let body = lower_ok(&m, 1);
         assert!(count_inst(&body, |i| matches!(i, Inst::ExcFlagGet)) >= 1);
         let has_branch_on_flag = body.blocks().iter().any(|b| {
             matches!(&b.terminator, Terminator::Branch { .. })
@@ -1279,21 +1200,17 @@ mod tests {
 
     #[test]
     fn lower_module_without_tags_skips_eh_machinery() {
-        // Same call pattern, but no tag registered: no EH lowering.
-        let module = mk_module(
+        let sig = mk_sig(&[], &[]);
+        let m = mk_mod(
             None,
-            vec![mk_sig(&[], &[])],
+            vec![sig.clone()],
             vec![
-                (mk_sig(&[], &[]), None),
-                (
-                    mk_sig(&[], &[]),
-                    Some(AstFuncBody::new(vec![], vec![Node::Call(0, vec![])])),
-                ),
+                (sig.clone(), None),
+                (sig, fn_body(vec![], vec![Node::Call(0, vec![])])),
             ],
+            None,
         );
-        let ir = lower_function(&module, 1, module.body_at(1)).expect("lower");
-        let body = ir.expect("body");
-
+        let body = lower_ok(&m, 1);
         assert_eq!(count_inst(&body, |i| matches!(i, Inst::ExcFlagGet)), 0);
         assert_eq!(count_inst(&body, |i| matches!(i, Inst::ExcSet { .. })), 0);
         assert_eq!(count_inst(&body, |i| matches!(i, Inst::ExcClear)), 0);
@@ -1301,31 +1218,26 @@ mod tests {
 
     #[test]
     fn lower_try_delegate_zero_is_transparent() {
-        // try { throw 0 } delegate 0 — no dispatch/catch blocks; throw
-        // propagates to the outer (function-level) handler.
-        let module = mk_module_with_tag(
-            vec![mk_sig(&[], &[])],
+        let sig = mk_sig(&[], &[]);
+        let m = mk_mod(
+            None,
+            vec![sig.clone()],
             vec![(
-                mk_sig(&[], &[]),
-                Some(AstFuncBody::new(
+                sig,
+                fn_body(
                     vec![],
-                    vec![Node::Try {
-                        body: vec![Node::Throw { tag: 0, arg: None }],
-                        catches: vec![],
-                        catch_all: None,
-                        delegate: Some(0),
-                    }],
-                )),
+                    vec![try_node(
+                        vec![Node::Throw { tag: 0, arg: None }],
+                        vec![],
+                        Some(0),
+                    )],
+                ),
             )],
-            0,
+            Some(0),
         );
-        let ir = lower_function(&module, 0, module.body_at(0)).expect("lower");
-        let body = ir.expect("body");
-
-        // No catch-dispatch machinery: ExcTagGet and ExcClear are absent.
+        let body = lower_ok(&m, 0);
         assert_eq!(count_inst(&body, |i| matches!(i, Inst::ExcTagGet)), 0);
         assert_eq!(count_inst(&body, |i| matches!(i, Inst::ExcClear)), 0);
-        // But the throw still fires.
         assert_eq!(
             count_inst(&body, |i| matches!(i, Inst::ExcSet { tag_index: 0 })),
             1
@@ -1334,27 +1246,28 @@ mod tests {
 
     #[test]
     fn lower_rethrow_nonzero_depth_errors() {
-        let module = mk_module_with_tag(
-            vec![mk_sig(&[], &[])],
+        let sig = mk_sig(&[], &[]);
+        let m = mk_mod(
+            None,
+            vec![sig.clone()],
             vec![(
-                mk_sig(&[], &[]),
-                Some(AstFuncBody::new(
+                sig,
+                fn_body(
                     vec![],
-                    vec![Node::Try {
-                        body: vec![],
-                        catches: vec![Catch {
+                    vec![try_node(
+                        vec![],
+                        vec![Catch {
                             tag_index: 0,
                             body: vec![Node::Rethrow(1)],
                         }],
-                        catch_all: None,
-                        delegate: None,
-                    }],
-                )),
+                        None,
+                    )],
+                ),
             )],
-            0,
+            Some(0),
         );
-        let err = lower_function(&module, 0, module.body_at(0))
-            .expect_err("expected unsupported depth error");
+        let err =
+            lower_function(&m, 0, m.body_at(0)).expect_err("expected unsupported depth error");
         assert!(
             format!("{err}").contains("rethrow"),
             "error should mention rethrow: {err}"

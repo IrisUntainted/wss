@@ -43,6 +43,23 @@ pub(super) struct BlockFrame {
 }
 
 impl BlockFrame {
+    pub(super) fn new(
+        kind: BlockKind,
+        return_types: Vec<ValType>,
+        temp_locals: Vec<u32>,
+        saved_temps: Vec<u32>,
+    ) -> Self {
+        Self {
+            kind,
+            return_types,
+            temp_locals,
+            insts: Vec::new(),
+            unreachable: false,
+            dummy_refs: Vec::new(),
+            saved_temps,
+        }
+    }
+
     pub(super) fn emit(&mut self, inst: Node) -> AstRef {
         let r = AstRef::new(self.insts.len());
         self.insts.push(inst);
@@ -79,18 +96,17 @@ impl BlockFrame {
         expected_ty: ValType,
     ) -> anyhow::Result<TypedAstRef> {
         if self.unreachable {
-            Ok(self.ensure_dummy(expected_ty))
-        } else {
-            let typed = ref_stack.pop().context("stack underflow")?;
-            if typed.ty != expected_ty {
-                bail!(
-                    "type mismatch: expected {:?}, got {:?}",
-                    expected_ty,
-                    typed.ty
-                );
-            }
-            Ok(typed)
+            return Ok(self.ensure_dummy(expected_ty));
         }
+        let typed = ref_stack.pop().context("stack underflow")?;
+        if typed.ty != expected_ty {
+            bail!(
+                "type mismatch: expected {:?}, got {:?}",
+                expected_ty,
+                typed.ty
+            );
+        }
+        Ok(typed)
     }
 
     pub(super) fn pop_ref_or_dummy(
@@ -101,18 +117,28 @@ impl BlockFrame {
         if self.unreachable || ref_stack.is_empty() {
             Ok(self.ensure_dummy(expected_ty))
         } else {
-            let typed = ref_stack
-                .pop()
-                .context("stack underflow in pop_ref_or_dummy")?;
-            if typed.ty != expected_ty {
-                bail!(
-                    "type mismatch: expected {:?}, got {:?}",
-                    expected_ty,
-                    typed.ty
-                );
-            }
-            Ok(typed)
+            self.pop_ref(ref_stack, expected_ty)
         }
+    }
+
+    pub(super) fn spill_temps(
+        &mut self,
+        ref_stack: &mut Vec<TypedAstRef>,
+        locals: &[ValType],
+        ctx: &str,
+    ) -> anyhow::Result<()> {
+        for i in (0..self.temp_locals.len()).rev() {
+            let temp = self.temp_locals[i];
+            let ty = locals
+                .get(temp as usize)
+                .copied()
+                .with_context(|| format!("{ctx} temp local: local {temp} out of bounds"))?;
+            let last_ref = self
+                .pop_ref(ref_stack, ty)
+                .with_context(|| format!("{ctx}: stack underflow"))?;
+            self.emit(Node::LocalSet(temp, last_ref.value));
+        }
+        Ok(())
     }
 }
 
