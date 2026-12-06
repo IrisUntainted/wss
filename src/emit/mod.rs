@@ -1033,6 +1033,14 @@ impl<'a> Emitter<'a> {
                             let (callee_need, callee_ret) =
                                 depth(*callee, by_pc, limit, memo, active)?;
                             need = need.max(sp + callee_need);
+                            if *callee == *cont {
+                                // Tail call: transfers directly to callee; callee's
+                                // return is this function's return (do not re-walk cont).
+                                ret_delta = Some(
+                                    ret_delta.map_or(sp + callee_ret, |d| d.max(sp + callee_ret)),
+                                );
+                                continue;
+                            }
                             after = sp + callee_ret;
                         }
                         work.push((*cont, after));
