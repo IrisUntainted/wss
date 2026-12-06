@@ -247,20 +247,15 @@ fn inst_complexity(kind: &Inst8Kind) -> usize {
 }
 
 fn must_order_before(a: &Inst8, b: &Inst8) -> bool {
-    register_order_dependent(a, b) || effect_order_dependent(&a.kind, &b.kind)
+    register_order_dependent(a, b) || effect_conflict(&a.kind, &b.kind, true)
 }
 
 fn can_share_cycle_after(prev: &Inst8, next: &Inst8) -> bool {
-    no_same_cycle_register_hazard(prev, next)
-        && !same_cycle_effect_conflict_after(&prev.kind, &next.kind)
+    no_same_cycle_register_hazard(prev, next) && !effect_conflict(&prev.kind, &next.kind, false)
 }
 
 fn register_order_dependent(a: &Inst8, b: &Inst8) -> bool {
-    let uses_a = a.uses();
-    let defs_a = a.defs();
-    let uses_b = b.uses();
-    let defs_b = b.defs();
-
+    let (uses_a, defs_a, uses_b, defs_b) = (a.uses(), a.defs(), b.uses(), b.defs());
     defs_a
         .iter()
         .any(|r| defs_b.contains(r) || uses_b.contains(r))
@@ -268,57 +263,10 @@ fn register_order_dependent(a: &Inst8, b: &Inst8) -> bool {
 }
 
 fn no_same_cycle_register_hazard(prev: &Inst8, next: &Inst8) -> bool {
-    let defs_prev = prev.defs();
-    let uses_next = next.uses();
-    let defs_next = next.defs();
-
+    let (defs_prev, uses_next, defs_next) = (prev.defs(), next.uses(), next.defs());
     !defs_prev
         .iter()
         .any(|r| defs_next.contains(r) || uses_next.contains(r))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemAccess {
-    Read { addr: Addr, byte_offset: u32 },
-    Write { addr: Addr, byte_offset: u32 },
-}
-
-impl MemAccess {
-    fn is_write(self) -> bool {
-        matches!(self, Self::Write { .. })
-    }
-
-    fn addr(self) -> Addr {
-        match self {
-            Self::Read { addr, .. } | Self::Write { addr, .. } => addr,
-        }
-    }
-
-    fn byte_offset(self) -> u32 {
-        match self {
-            Self::Read { byte_offset, .. } | Self::Write { byte_offset, .. } => byte_offset,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GlobalAccess {
-    Read { global_idx: u32, lane: u8 },
-    Write { global_idx: u32, lane: u8 },
-}
-
-impl GlobalAccess {
-    fn is_write(self) -> bool {
-        matches!(self, Self::Write { .. })
-    }
-
-    fn key(self) -> (u32, u8) {
-        match self {
-            Self::Read { global_idx, lane } | Self::Write { global_idx, lane } => {
-                (global_idx, lane)
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,12 +287,13 @@ impl CsAccess {
     }
 }
 
-fn effect_order_dependent(a: &Inst8Kind, b: &Inst8Kind) -> bool {
-    effect_conflict(a, b, true)
-}
-
-fn same_cycle_effect_conflict_after(prev: &Inst8Kind, next: &Inst8Kind) -> bool {
-    effect_conflict(prev, next, false)
+fn rw_conflict(
+    l_write: bool,
+    r_write: bool,
+    reads_need_order: bool,
+    same: impl FnOnce() -> bool,
+) -> bool {
+    (l_write || r_write) && (reads_need_order || l_write) && same()
 }
 
 fn effect_conflict(a: &Inst8Kind, b: &Inst8Kind, reads_need_order: bool) -> bool {
@@ -353,20 +302,16 @@ fn effect_conflict(a: &Inst8Kind, b: &Inst8Kind, reads_need_order: bool) -> bool
             (CsAccess::StackPtrAdjust, _) | (_, CsAccess::StackPtrAdjust) => true,
             (CsAccess::Read { .. }, CsAccess::Read { .. }) => false,
             _ => {
-                let (l_slot, l_mask) = lhs.slot_mask();
-                let (r_slot, r_mask) = rhs.slot_mask();
+                let ((l_slot, l_mask), (r_slot, r_mask)) = (lhs.slot_mask(), rhs.slot_mask());
                 l_slot == r_slot && (l_mask & r_mask) != 0
             }
         };
     }
 
     if is_io_op(a) && is_io_op(b) {
-        let a_is_put = matches!(a, Inst8Kind::Putchar(_) | Inst8Kind::PutcharIf { .. });
-        let b_is_put = matches!(b, Inst8Kind::Putchar(_) | Inst8Kind::PutcharIf { .. });
-        if !reads_need_order && a_is_put && b_is_put {
-            return false;
-        }
-        return true;
+        let is_put =
+            |k: &Inst8Kind| matches!(k, Inst8Kind::Putchar(_) | Inst8Kind::PutcharIf { .. });
+        return reads_need_order || !(is_put(a) && is_put(b));
     }
 
     // An increment reads and writes four bytes: order it against every
@@ -378,82 +323,47 @@ fn effect_conflict(a: &Inst8Kind, b: &Inst8Kind, reads_need_order: bool) -> bool
         return true;
     }
 
-    if let (Some(lhs), Some(rhs)) = (mem_access(a), mem_access(b)) {
-        if !(lhs.is_write() || rhs.is_write()) {
-            return false;
-        }
-
-        if !reads_need_order && !lhs.is_write() {
-            return false;
-        }
-
+    if let (Some((lw, la, lo)), Some((rw, ra, ro))) = (mem_access(a), mem_access(b)) {
         // If both instructions use the same runtime address expression, we can
         // prove disjointness byte-by-byte and keep only true byte conflicts ordered.
-        if lhs.addr() == rhs.addr() {
-            return lhs.byte_offset() == rhs.byte_offset();
-        }
-
-        // may alias
-        return true;
+        return rw_conflict(lw, rw, reads_need_order, || la != ra || lo == ro);
     }
 
-    if let (Some(lhs), Some(rhs)) = (global_access(a), global_access(b)) {
-        if !(lhs.is_write() || rhs.is_write()) {
-            return false;
-        }
-        if !reads_need_order && !lhs.is_write() {
-            return false;
-        }
-        return lhs.key() == rhs.key();
+    if let (Some((lw, lk)), Some((rw, rk))) = (global_access(a), global_access(b)) {
+        return rw_conflict(lw, rw, reads_need_order, || lk == rk);
     }
 
-    if let (Some(lhs), Some(rhs)) = (eh_access(a), eh_access(b)) {
-        if !(lhs.is_write() || rhs.is_write()) {
-            return false;
-        }
-        if !reads_need_order && !lhs.is_write() {
-            return false;
-        }
-        return lhs.channel() == rhs.channel();
+    if let (Some((lw, lc)), Some((rw, rc))) = (eh_access(a), eh_access(b)) {
+        return rw_conflict(lw, rw, reads_need_order, || lc == rc);
     }
 
     false
 }
 
-fn mem_access(kind: &Inst8Kind) -> Option<MemAccess> {
+fn mem_access(kind: &Inst8Kind) -> Option<(bool, Addr, u32)> {
     match kind {
-        Inst8Kind::LoadMem { base, addr, lane } => Some(MemAccess::Read {
-            addr: *addr,
-            byte_offset: (*base as u32) + (*lane as u32),
-        }),
+        Inst8Kind::LoadMem { base, addr, lane } => {
+            Some((false, *addr, u32::from(*base) + u32::from(*lane)))
+        }
         Inst8Kind::StoreMem {
             base, addr, lane, ..
-        } => Some(MemAccess::Write {
-            addr: *addr,
-            byte_offset: (*base as u32) + (*lane as u32),
-        }),
+        } => Some((true, *addr, u32::from(*base) + u32::from(*lane))),
         _ => None,
     }
 }
 
-fn global_access(kind: &Inst8Kind) -> Option<GlobalAccess> {
+fn global_access(kind: &Inst8Kind) -> Option<(bool, (u32, u8))> {
     match kind {
-        Inst8Kind::GlobalGetByte { global_idx, lane } => Some(GlobalAccess::Read {
-            global_idx: *global_idx,
-            lane: *lane,
-        }),
+        Inst8Kind::GlobalGetByte { global_idx, lane } => Some((false, (*global_idx, *lane))),
         Inst8Kind::GlobalSetByte {
             global_idx, lane, ..
-        } => Some(GlobalAccess::Write {
-            global_idx: *global_idx,
-            lane: *lane,
-        }),
+        } => Some((true, (*global_idx, *lane))),
         _ => None,
     }
 }
 
 fn cs_access(kind: &Inst8Kind) -> Option<CsAccess> {
-    fn byte_access(offset: u16, is_write: bool) -> CsAccess {
+    let byte_access = |offset: u16, is_write: bool| {
         let slot = offset / 2;
         let lane_mask = if offset.is_multiple_of(2) { 0b01 } else { 0b10 };
         if is_write {
@@ -461,7 +371,7 @@ fn cs_access(kind: &Inst8Kind) -> Option<CsAccess> {
         } else {
             CsAccess::Read { slot, lane_mask }
         }
-    }
+    };
 
     Some(match kind {
         Inst8Kind::CsStore { offset, .. } => byte_access(*offset, true),
@@ -493,34 +403,14 @@ enum EhChannel {
     Payload { lane: u8 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EhAccess {
-    Read(EhChannel),
-    Write(EhChannel),
-}
-
-impl EhAccess {
-    fn is_write(self) -> bool {
-        matches!(self, Self::Write(_))
-    }
-
-    fn channel(self) -> EhChannel {
-        match self {
-            Self::Read(c) | Self::Write(c) => c,
-        }
-    }
-}
-
-fn eh_access(kind: &Inst8Kind) -> Option<EhAccess> {
+fn eh_access(kind: &Inst8Kind) -> Option<(bool, EhChannel)> {
     Some(match kind {
-        Inst8Kind::ExcFlagGet => EhAccess::Read(EhChannel::Flag),
-        Inst8Kind::ExcFlagSet { .. } => EhAccess::Write(EhChannel::Flag),
-        Inst8Kind::ExcTagGet { lane } => EhAccess::Read(EhChannel::Tag { lane: *lane }),
-        Inst8Kind::ExcTagSet { lane, .. } => EhAccess::Write(EhChannel::Tag { lane: *lane }),
-        Inst8Kind::ExcPayloadGet { lane } => EhAccess::Read(EhChannel::Payload { lane: *lane }),
-        Inst8Kind::ExcPayloadSet { lane, .. } => {
-            EhAccess::Write(EhChannel::Payload { lane: *lane })
-        }
+        Inst8Kind::ExcFlagGet => (false, EhChannel::Flag),
+        Inst8Kind::ExcFlagSet { .. } => (true, EhChannel::Flag),
+        Inst8Kind::ExcTagGet { lane } => (false, EhChannel::Tag { lane: *lane }),
+        Inst8Kind::ExcTagSet { lane, .. } => (true, EhChannel::Tag { lane: *lane }),
+        Inst8Kind::ExcPayloadGet { lane } => (false, EhChannel::Payload { lane: *lane }),
+        Inst8Kind::ExcPayloadSet { lane, .. } => (true, EhChannel::Payload { lane: *lane }),
         _ => return None,
     })
 }
@@ -531,7 +421,6 @@ pub(crate) fn rewrite_term_pcs(
 ) -> anyhow::Result<Terminator8> {
     Ok(match term {
         Terminator8::Goto(pc) => Terminator8::Goto(map_target_pc(pc, first_pc_map)?),
-
         Terminator8::Branch {
             cond,
             if_true,
@@ -541,7 +430,6 @@ pub(crate) fn rewrite_term_pcs(
             if_true: map_target_pc(if_true, first_pc_map)?,
             if_false: map_target_pc(if_false, first_pc_map)?,
         },
-
         Terminator8::Switch {
             index,
             targets,
@@ -554,32 +442,21 @@ pub(crate) fn rewrite_term_pcs(
                 .collect::<anyhow::Result<Vec<_>>>()?,
             default: map_target_pc(default, first_pc_map)?,
         },
-
         Terminator8::CallSetup {
             callee_entry,
             cont,
             args,
             callee_arg_vregs,
         } => Terminator8::CallSetup {
-            callee_entry: map_call_target(callee_entry, first_pc_map)?,
+            callee_entry: match callee_entry {
+                CallTarget::Pc(pc) => CallTarget::Pc(map_target_pc(pc, first_pc_map)?),
+                b => b,
+            },
             cont: map_target_pc(cont, first_pc_map)?,
             args,
             callee_arg_vregs,
         },
-
-        Terminator8::Return { val } => Terminator8::Return { val },
-        Terminator8::Exit { val } => Terminator8::Exit { val },
-        Terminator8::Trap(code) => Terminator8::Trap(code),
-    })
-}
-
-fn map_call_target(
-    target: CallTarget,
-    first_pc_map: &HashMap<Pc, Pc>,
-) -> anyhow::Result<CallTarget> {
-    Ok(match target {
-        CallTarget::Pc(pc) => CallTarget::Pc(map_target_pc(pc, first_pc_map)?),
-        CallTarget::Builtin(builtin) => CallTarget::Builtin(builtin),
+        other => other,
     })
 }
 
@@ -613,320 +490,195 @@ mod tests {
     fn r(i: u16) -> Val8 {
         Val8::reg(i)
     }
+    fn addr() -> Addr {
+        Addr::new(r(10), r(11))
+    }
+    fn st(base: u16, addr: Addr, lane: u8, val: u16) -> Inst8 {
+        Inst8::no_dst(Inst8Kind::StoreMem {
+            base,
+            addr,
+            lane,
+            val: r(val),
+        })
+    }
+    fn ld(dst: u16, base: u16, addr: Addr, lane: u8) -> Inst8 {
+        Inst8::with_dst(r(dst), Inst8Kind::LoadMem { base, addr, lane })
+    }
+    fn cs_st(offset: u16, val: u16) -> Inst8 {
+        Inst8::no_dst(Inst8Kind::CsStore {
+            offset,
+            val: r(val),
+        })
+    }
+    fn cs_ld(dst: u16, offset: u16) -> Inst8 {
+        Inst8::with_dst(r(dst), Inst8Kind::CsLoad { offset })
+    }
+    fn cs_st_pc(offset: u16, pc: u16) -> Inst8 {
+        Inst8::no_dst(Inst8Kind::CsStorePc {
+            offset,
+            val: Pc::new(pc),
+        })
+    }
+    fn gset(lane: u8, val: u16) -> Inst8 {
+        Inst8::no_dst(Inst8Kind::GlobalSetByte {
+            global_idx: 0,
+            lane,
+            val: r(val),
+        })
+    }
+    fn sub(dst: u16, a: u16, b: u16) -> Inst8 {
+        Inst8::with_dst(r(dst), Inst8Kind::Sub(r(a), r(b)))
+    }
+    fn put(v: u16) -> Inst8 {
+        Inst8::no_dst(Inst8Kind::Putchar(r(v)))
+    }
+    fn check_lens(insts: &[Inst8], expected: &[usize]) -> Vec<Vec<Inst8>> {
+        let cycles = schedule_block_ops(insts);
+        let lens: Vec<usize> = cycles.iter().map(Vec::len).collect();
+        assert_eq!(lens, expected);
+        cycles
+    }
 
     #[test]
     fn schedule_allows_cs_stores_to_different_slots() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::CsStore {
-                offset: 0,
-                val: r(10),
-            }),
-            Inst8::no_dst(Inst8Kind::CsStore {
-                offset: 1,
-                val: r(11),
-            }),
-            Inst8::no_dst(Inst8Kind::CsStorePc {
-                offset: 2,
-                val: Pc::new(99),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 3);
+        check_lens(&[cs_st(0, 10), cs_st(1, 11), cs_st_pc(2, 99)], &[3]);
     }
 
     #[test]
     fn schedule_allows_cs_loads_to_different_slots() {
-        let insts = vec![
-            Inst8::with_dst(r(20), Inst8Kind::CsLoad { offset: 0 }),
-            Inst8::with_dst(r(21), Inst8Kind::CsLoad { offset: 1 }),
-            Inst8::with_dst(r(22), Inst8Kind::CsLoad { offset: 2 }),
-            Inst8::with_dst(r(23), Inst8Kind::CsLoad { offset: 3 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 4);
+        check_lens(
+            &[cs_ld(20, 0), cs_ld(21, 1), cs_ld(22, 2), cs_ld(23, 3)],
+            &[4],
+        );
     }
 
     #[test]
     fn schedule_orders_cs_write_then_read_same_slot() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::CsStore {
-                offset: 5,
-                val: r(10),
-            }),
-            Inst8::with_dst(r(11), Inst8Kind::CsLoad { offset: 5 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        check_lens(&[cs_st(5, 10), cs_ld(11, 5)], &[1, 1]);
     }
 
     #[test]
     fn schedule_orders_cs_sp_adjustments_with_stack_accesses() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::CsFree(1)),
-            Inst8::no_dst(Inst8Kind::CsLoadPc { offset: 0 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        check_lens(
+            &[
+                Inst8::no_dst(Inst8Kind::CsFree(1)),
+                Inst8::no_dst(Inst8Kind::CsLoadPc { offset: 0 }),
+            ],
+            &[1, 1],
+        );
     }
 
     #[test]
     fn schedule_orders_cs_store_pc_then_cs_load_byte_same_slot() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::CsStorePc {
-                offset: 1,
-                val: Pc::new(100),
-            }),
-            // byte offset 2 maps to slot 1, low lane
-            Inst8::with_dst(r(20), Inst8Kind::CsLoad { offset: 2 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        // byte offset 2 maps to slot 1, low lane
+        check_lens(&[cs_st_pc(1, 100), cs_ld(20, 2)], &[1, 1]);
     }
 
     #[test]
     fn schedule_orders_cs_store_byte_then_cs_load_pc_same_slot() {
-        let insts = vec![
-            // byte offset 3 maps to slot 1, high lane
-            Inst8::no_dst(Inst8Kind::CsStore {
-                offset: 3,
-                val: r(10),
-            }),
-            Inst8::no_dst(Inst8Kind::CsLoadPc { offset: 1 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        // byte offset 3 maps to slot 1, high lane
+        check_lens(
+            &[
+                cs_st(3, 10),
+                Inst8::no_dst(Inst8Kind::CsLoadPc { offset: 1 }),
+            ],
+            &[1, 1],
+        );
     }
 
     #[test]
     fn schedule_allows_cs_store_pc_then_cs_load_byte_different_slot() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::CsStorePc {
-                offset: 1,
-                val: Pc::new(100),
-            }),
-            // byte offset 4 maps to slot 2, low lane
-            Inst8::with_dst(r(20), Inst8Kind::CsLoad { offset: 4 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 2);
+        // byte offset 4 maps to slot 2, low lane
+        check_lens(&[cs_st_pc(1, 100), cs_ld(20, 4)], &[2]);
     }
 
     #[test]
     fn schedule_allows_byte_disjoint_store_pattern() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(20),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 1,
-                val: r(21),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 2,
-                addr,
-                lane: 0,
-                val: r(22),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 2,
-                addr,
-                lane: 1,
-                val: r(23),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 4);
+        let a = addr();
+        check_lens(
+            &[
+                st(0, a, 0, 20),
+                st(0, a, 1, 21),
+                st(2, a, 0, 22),
+                st(2, a, 1, 23),
+            ],
+            &[4],
+        );
     }
 
     #[test]
     fn schedule_packs_read_before_register_clobber() {
-        let insts = vec![
-            Inst8::with_dst(r(20), Inst8Kind::Sub(r(10), r(11))),
-            Inst8::with_dst(r(10), Inst8Kind::Copy(r(12))),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 2);
+        check_lens(
+            &[
+                sub(20, 10, 11),
+                Inst8::with_dst(r(10), Inst8Kind::Copy(r(12))),
+            ],
+            &[2],
+        );
     }
 
     #[test]
     fn schedule_splits_write_before_register_read() {
-        let insts = vec![
-            Inst8::with_dst(r(10), Inst8Kind::Copy(r(12))),
-            Inst8::with_dst(r(20), Inst8Kind::Sub(r(10), r(11))),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        check_lens(
+            &[
+                Inst8::with_dst(r(10), Inst8Kind::Copy(r(12))),
+                sub(20, 10, 11),
+            ],
+            &[1, 1],
+        );
     }
 
     #[test]
     fn schedule_packs_load_before_same_byte_store() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::with_dst(
-                r(20),
-                Inst8Kind::LoadMem {
-                    base: 0,
-                    addr,
-                    lane: 0,
-                },
-            ),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(30),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 2);
+        let a = addr();
+        check_lens(&[ld(20, 0, a, 0), st(0, a, 0, 30)], &[2]);
     }
 
     #[test]
     fn schedule_packs_independent_compute_with_mem_stores() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::with_dst(r(20), Inst8Kind::Sub(r(1), r(2))),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(30),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 1,
-                val: r(31),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 3);
+        let a = addr();
+        check_lens(&[sub(20, 1, 2), st(0, a, 0, 30), st(0, a, 1, 31)], &[3]);
     }
 
     #[test]
     fn schedule_packs_more_than_sixteen_independent_mem_stores() {
-        let addr = Addr::new(r(10), r(11));
-        let insts: Vec<Inst8> = (0..17)
-            .map(|i| {
-                Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: i,
-                    addr,
-                    lane: 0,
-                    val: r(20 + i),
-                })
-            })
-            .collect();
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 17);
+        let a = addr();
+        let insts: Vec<Inst8> = (0..17).map(|i| st(i, a, 0, 20 + i)).collect();
+        check_lens(&insts, &[17]);
     }
 
     #[test]
     fn schedule_splits_compute_from_mem_store_cycle() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::with_dst(r(20), Inst8Kind::Sub(r(1), r(2))),
-            Inst8::with_dst(
-                r(21),
-                Inst8Kind::Add32Byte {
-                    lhs: Word::new(r(3), r(4), r(5), r(6)),
-                    rhs: Word::new(r(7), r(8), r(9), r(10)),
-                    lane: 3,
-                },
-            ),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(20),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 1,
-                val: r(21),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 2);
-        assert_eq!(cycles[1].len(), 2);
+        let a = addr();
+        let cycles = check_lens(
+            &[
+                sub(20, 1, 2),
+                Inst8::with_dst(
+                    r(21),
+                    Inst8Kind::Add32Byte {
+                        lhs: Word::new(r(3), r(4), r(5), r(6)),
+                        rhs: Word::new(r(7), r(8), r(9), r(10)),
+                        lane: 3,
+                    },
+                ),
+                st(0, a, 0, 20),
+                st(0, a, 1, 21),
+            ],
+            &[2, 2],
+        );
         assert!(matches!(cycles[1][0].kind, Inst8Kind::StoreMem { .. }));
         assert!(matches!(cycles[1][1].kind, Inst8Kind::StoreMem { .. }));
     }
 
     #[test]
     fn schedule_packs_mem_stores_with_putchar_in_one_cycle() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(20),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 1,
-                val: r(21),
-            }),
-            Inst8::no_dst(Inst8Kind::Putchar(r(20))),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 3);
+        let a = addr();
+        check_lens(&[st(0, a, 0, 20), st(0, a, 1, 21), put(20)], &[3]);
     }
 
     #[test]
     fn schedule_packs_multiple_putchars_in_one_cycle() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::Putchar(r(20))),
-            Inst8::no_dst(Inst8Kind::Putchar(r(21))),
-            Inst8::no_dst(Inst8Kind::Putchar(r(22))),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 3);
+        let cycles = check_lens(&[put(20), put(21), put(22)], &[3]);
         // IR order preserved: r20, r21, r22.
         let order: Vec<u16> = cycles[0]
             .iter()
@@ -940,134 +692,47 @@ mod tests {
 
     #[test]
     fn schedule_orders_store_store_same_byte() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(20),
-            }),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(21),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        let a = addr();
+        check_lens(&[st(0, a, 0, 20), st(0, a, 0, 21)], &[1, 1]);
     }
 
     #[test]
     fn schedule_orders_store_load_for_unknown_alias() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr: Addr::new(r(10), r(11)),
-                lane: 0,
-                val: r(20),
-            }),
-            Inst8::with_dst(
-                r(30),
-                Inst8Kind::LoadMem {
-                    base: 0,
-                    addr: Addr::new(r(12), r(13)),
-                    lane: 0,
-                },
-            ),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        check_lens(
+            &[st(0, addr(), 0, 20), ld(30, 0, Addr::new(r(12), r(13)), 0)],
+            &[1, 1],
+        );
     }
 
     #[test]
     fn schedule_allows_disjoint_global_writes() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx: 0,
-                lane: 0,
-                val: r(10),
-            }),
-            Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx: 0,
-                lane: 1,
-                val: r(11),
-            }),
-            Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx: 0,
-                lane: 2,
-                val: r(12),
-            }),
-            Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx: 0,
-                lane: 3,
-                val: r(13),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 4);
-        assert!(matches!(
-            cycles[0][0].kind,
-            Inst8Kind::GlobalSetByte { lane: 0, .. }
-        ));
-        assert!(matches!(
-            cycles[0][1].kind,
-            Inst8Kind::GlobalSetByte { lane: 1, .. }
-        ));
-        assert!(matches!(
-            cycles[0][2].kind,
-            Inst8Kind::GlobalSetByte { lane: 2, .. }
-        ));
-        assert!(matches!(
-            cycles[0][3].kind,
-            Inst8Kind::GlobalSetByte { lane: 3, .. }
-        ));
+        let cycles = check_lens(&[gset(0, 10), gset(1, 11), gset(2, 12), gset(3, 13)], &[4]);
+        for (i, op) in cycles[0].iter().enumerate() {
+            assert!(matches!(
+                op.kind,
+                Inst8Kind::GlobalSetByte { lane, .. } if lane == i as u8
+            ));
+        }
     }
 
     #[test]
     fn schedule_orders_global_writes_to_same_lane() {
-        let insts = vec![
-            Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx: 0,
-                lane: 0,
-                val: r(10),
-            }),
-            Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx: 0,
-                lane: 0,
-                val: r(11),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
-        assert_eq!(cycles[0].len(), 1);
-        assert_eq!(cycles[1].len(), 1);
+        check_lens(&[gset(0, 10), gset(0, 11)], &[1, 1]);
     }
 
     #[test]
     fn schedule_packs_add32_byte_projections_into_one_cycle() {
         let lhs = Word::new(r(0), r(1), r(2), r(3));
         let rhs = Word::new(r(4), r(5), r(6), r(7));
-        let insts = vec![
-            Inst8::with_dst(r(20), Inst8Kind::Add32Byte { lhs, rhs, lane: 0 }),
-            Inst8::with_dst(r(21), Inst8Kind::Add32Byte { lhs, rhs, lane: 1 }),
-            Inst8::with_dst(r(22), Inst8Kind::Add32Byte { lhs, rhs, lane: 2 }),
-            Inst8::with_dst(r(23), Inst8Kind::Add32Byte { lhs, rhs, lane: 3 }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 4);
+        let insts: Vec<Inst8> = (0..4u8)
+            .map(|lane| {
+                Inst8::with_dst(
+                    r(20 + u16::from(lane)),
+                    Inst8Kind::Add32Byte { lhs, rhs, lane },
+                )
+            })
+            .collect();
+        check_lens(&insts, &[4]);
     }
 
     #[test]
@@ -1078,14 +743,7 @@ mod tests {
             func_blocks: vec![vec![
                 BasicBlock8 {
                     id: Pc::new(0),
-                    insts: vec![
-                        Inst8::no_dst(Inst8Kind::CsStorePc {
-                            offset: 0,
-                            val: Pc::new(1),
-                        }),
-                        Inst8::with_dst(r(8), Inst8Kind::Sub(r(0), r(1))),
-                        Inst8::no_dst(Inst8Kind::Putchar(r(8))),
-                    ],
+                    insts: vec![cs_st_pc(0, 1), sub(8, 0, 1), put(8)],
                     terminator: Terminator8::Goto(Pc::new(1)),
                 },
                 BasicBlock8 {
@@ -1118,37 +776,11 @@ mod tests {
 
     #[test]
     fn schedule_splits_load_from_dependent_putchar() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::with_dst(
-                r(20),
-                Inst8Kind::LoadMem {
-                    base: 0,
-                    addr,
-                    lane: 0,
-                },
-            ),
-            Inst8::no_dst(Inst8Kind::Putchar(r(20))),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
+        check_lens(&[ld(20, 0, addr(), 0), put(20)], &[1, 1]);
     }
 
     #[test]
     fn schedule_splits_add_from_dependent_store() {
-        let addr = Addr::new(r(10), r(11));
-        let insts = vec![
-            Inst8::with_dst(r(20), Inst8Kind::Sub(r(1), r(2))),
-            Inst8::no_dst(Inst8Kind::StoreMem {
-                base: 0,
-                addr,
-                lane: 0,
-                val: r(20),
-            }),
-        ];
-
-        let cycles = schedule_block_ops(&insts);
-        assert_eq!(cycles.len(), 2);
+        check_lens(&[sub(20, 1, 2), st(0, addr(), 0, 20)], &[1, 1]);
     }
 }

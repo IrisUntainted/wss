@@ -1,90 +1,47 @@
 use super::bool::{BoolOp, make_bool_kind};
 use super::facts::{RegFact, build_reg_facts, const_fact, imm_kind, is_bool_fact};
 use super::*;
-use crate::ir8::BoolNary8;
-use crate::ir8::Cmp32Op;
+use crate::ir8::{BoolNary8, Cmp32Op};
 
-#[derive(Default)]
-pub(super) struct InstSimplify {
-    facts: HashMap<Val8, RegFact>,
-}
-
-impl InstSimplify {
-    pub(super) fn run(&mut self, blocks: &mut [BasicBlock8]) -> bool {
-        if blocks.is_empty() {
-            self.facts.clear();
-            return false;
-        }
-
-        self.facts = build_reg_facts(blocks);
-        simplify_blocks_with_facts(blocks, &self.facts)
+pub(super) fn instsimplify(blocks: &mut [BasicBlock8]) -> bool {
+    if blocks.is_empty() {
+        return false;
     }
-}
-
-fn simplify_blocks_with_facts(blocks: &mut [BasicBlock8], facts: &HashMap<Val8, RegFact>) -> bool {
+    let facts = build_reg_facts(blocks);
     let mut changed = false;
-
     for bb in blocks.iter_mut() {
         for inst in &mut bb.insts {
-            let new_kind = simplify_kind(inst.kind, facts);
+            let new_kind = simplify_kind(inst.kind, &facts);
             if new_kind != inst.kind {
                 inst.kind = new_kind;
                 changed = true;
             }
         }
-
-        let old_len = bb.insts.len();
-        bb.insts
-            .retain(|inst| !matches!(inst.kind, Inst8Kind::Copy(src) if inst.dst == Some(src)));
-        changed |= bb.insts.len() != old_len;
-
-        let new_term = simplify_term(bb.terminator.clone(), facts);
+        changed |= drop_self_copies(&mut bb.insts);
+        let new_term = simplify_term(bb.terminator.clone(), &facts);
         if new_term != bb.terminator {
             bb.terminator = new_term;
             changed = true;
         }
     }
-
     changed
 }
 
 fn simplify_bool_nary(op: BoolOp, vals: &BoolNary8, facts: &HashMap<Val8, RegFact>) -> Inst8Kind {
-    let const_of = |val: Val8| const_fact(facts, val);
-
     let mut kept = Vec::with_capacity(usize::from(vals.len));
     let mut seen = HashSet::new();
     for &val in vals.as_slice() {
-        let cst = const_of(val);
-        match op {
-            BoolOp::And => {
-                if matches!(cst, Some(0)) {
-                    return imm_kind(0);
-                }
-                if cst.is_some() {
-                    continue;
-                }
-            }
-            BoolOp::Or => {
-                if matches!(cst, Some(v) if v != 0) {
-                    return imm_kind(1);
-                }
-                if matches!(cst, Some(0)) {
-                    continue;
-                }
-            }
-        }
-        if seen.insert(val) {
-            kept.push(val);
+        match (op, const_fact(facts, val)) {
+            (BoolOp::And, Some(0)) => return imm_kind(0),
+            (BoolOp::And, Some(_)) | (BoolOp::Or, Some(0)) => continue,
+            (BoolOp::Or, Some(_)) => return imm_kind(1),
+            (_, None) if seen.insert(val) => kept.push(val),
+            _ => {}
         }
     }
-
     if kept.is_empty() {
-        return imm_kind(match op {
-            BoolOp::And => 1,
-            BoolOp::Or => 0,
-        });
+        return imm_kind(u8::from(op == BoolOp::And));
     }
-
     make_bool_kind(op, &kept).expect("non-empty bool op inputs should fit IR8 nary limit")
 }
 
@@ -104,8 +61,7 @@ fn const_word_prefix(word: Word, lane: u8, facts: &HashMap<Val8, RegFact>) -> Op
         .enumerate()
         .take(usize::from(lane) + 1)
     {
-        let value = const_fact(facts, byte)?;
-        out |= u32::from(value) << (idx * 8);
+        out |= u32::from(const_fact(facts, byte)?) << (idx * 8);
     }
     Some(out)
 }
@@ -113,31 +69,65 @@ fn const_word_prefix(word: Word, lane: u8, facts: &HashMap<Val8, RegFact>) -> Op
 fn simplify_kind(kind: Inst8Kind, facts: &HashMap<Val8, RegFact>) -> Inst8Kind {
     let const_of = |r: Val8| const_fact(facts, r);
     let is_bool = |r: Val8| is_bool_fact(facts, r);
+    let wp = |w: Word, lane: u8| const_word_prefix(w, lane, facts);
+
+    let eq_ne = |l: Val8, r: Val8, is_eq: bool| {
+        let (l, r) = canon_comm(l, r);
+        if l == r {
+            return imm_kind(u8::from(is_eq));
+        }
+        match (const_of(l), const_of(r)) {
+            (Some(a), Some(b)) => imm_kind(u8::from((a == b) == is_eq)),
+            (_, Some(v @ (0 | 1))) if is_bool(l) => {
+                if (v == 1) == is_eq {
+                    Inst8Kind::Copy(l)
+                } else {
+                    Inst8Kind::BoolNot(l)
+                }
+            }
+            _ if is_eq => Inst8Kind::Eq(l, r),
+            _ => Inst8Kind::Ne(l, r),
+        }
+    };
+
+    let cmp_u8 = |l: Val8, r: Val8, is_lt: bool| {
+        if l == r {
+            return imm_kind(u8::from(!is_lt));
+        }
+        match (const_of(l), const_of(r)) {
+            (Some(a), Some(b)) => imm_kind(u8::from((a < b) == is_lt)),
+            (_, Some(0)) => imm_kind(u8::from(!is_lt)),
+            (_, Some(1)) => {
+                if is_lt {
+                    Inst8Kind::Eq(l, Val8::imm(0))
+                } else {
+                    Inst8Kind::Ne(l, Val8::imm(0))
+                }
+            }
+            (Some(0), _) => {
+                if is_lt {
+                    Inst8Kind::Ne(r, Val8::imm(0))
+                } else {
+                    Inst8Kind::Eq(r, Val8::imm(0))
+                }
+            }
+            _ => kind,
+        }
+    };
 
     match kind {
-        Inst8Kind::Getchar { .. }
-        | Inst8Kind::RandomByte { .. }
-        | Inst8Kind::GlobalGetByte { .. } => kind,
-        Inst8Kind::Copy(_) => kind,
-        Inst8Kind::Mul32Byte { lhs, rhs, lane } => {
-            // The low `lane + 1` bytes of a product only depend on the low
-            // `lane + 1` bytes of each operand.
-            match (
-                const_word_prefix(lhs, lane, facts),
-                const_word_prefix(rhs, lane, facts),
-            ) {
-                (Some(a), Some(b)) => imm_kind((a.wrapping_mul(b) >> (lane * 8)) as u8),
-                (Some(0), _) | (_, Some(0)) => imm_kind(0),
-                _ => kind,
-            }
-        }
+        Inst8Kind::Mul32Byte { lhs, rhs, lane } => match (wp(lhs, lane), wp(rhs, lane)) {
+            (Some(a), Some(b)) => imm_kind((a.wrapping_mul(b) >> (lane * 8)) as u8),
+            (Some(0), _) | (_, Some(0)) => imm_kind(0),
+            _ => kind,
+        },
         Inst8Kind::DivRem32ConstByte {
             lhs,
             denom,
             signed,
             rem,
             lane,
-        } => match const_word_prefix(lhs, 3, facts) {
+        } => match wp(lhs, 3) {
             Some(a) => imm_kind(crate::ir8::divrem32_const_byte(a, denom, signed, rem, lane)),
             None => kind,
         },
@@ -147,68 +137,43 @@ fn simplify_kind(kind: Inst8Kind, facts: &HashMap<Val8, RegFact>) -> Inst8Kind {
             signed,
             rem,
             lane,
-        } => match (
-            const_word_prefix(lhs, 3, facts),
-            const_word_prefix(rhs, 3, facts),
-        ) {
-            (Some(a), Some(d)) => match crate::ir8::divrem32_byte(a, d, signed, rem, lane) {
-                Some(v) => imm_kind(v),
-                None => kind,
-            },
+        } => match (wp(lhs, 3), wp(rhs, 3)) {
+            (Some(a), Some(d)) => {
+                crate::ir8::divrem32_byte(a, d, signed, rem, lane).map_or(kind, imm_kind)
+            }
             // `0 / d` and `0 % d` are zero (`d` is nonzero here).
             (Some(0), None) => imm_kind(0),
             _ => kind,
         },
-        Inst8Kind::Add32Byte { lhs, rhs, lane } => {
-            match (
-                const_word_prefix(lhs, lane, facts),
-                const_word_prefix(rhs, lane, facts),
-            ) {
-                (Some(a), Some(b)) => {
-                    imm_kind((((u64::from(a) + u64::from(b)) >> (lane * 8)) & 0xff) as u8)
-                }
-                _ => kind,
+        Inst8Kind::Add32Byte { lhs, rhs, lane } => match (wp(lhs, lane), wp(rhs, lane)) {
+            (Some(a), Some(b)) => {
+                imm_kind((((u64::from(a) + u64::from(b)) >> (lane * 8)) & 0xff) as u8)
             }
-        }
-        Inst8Kind::Sub32Byte { lhs, rhs, lane } => {
-            match (
-                const_word_prefix(lhs, lane, facts),
-                const_word_prefix(rhs, lane, facts),
-            ) {
-                (Some(a), Some(b)) => {
-                    let bits = 8 * (u32::from(lane) + 1);
-                    let modulus = 1i128 << bits;
-                    let diff = (i128::from(a) - i128::from(b)).rem_euclid(modulus);
-                    imm_kind(((diff >> (u32::from(lane) * 8)) & 0xff) as u8)
-                }
-                _ => kind,
+            _ => kind,
+        },
+        Inst8Kind::Sub32Byte { lhs, rhs, lane } => match (wp(lhs, lane), wp(rhs, lane)) {
+            (Some(a), Some(b)) => {
+                let modulus = 1i128 << (8 * (u32::from(lane) + 1));
+                let diff = (i128::from(a) - i128::from(b)).rem_euclid(modulus);
+                imm_kind(((diff >> (u32::from(lane) * 8)) & 0xff) as u8)
             }
-        }
+            _ => kind,
+        },
         Inst8Kind::Cmp32 {
             op,
             lhs,
             rhs,
             signed,
         } => {
-            let narrow = |w: Word| {
-                [w.b1, w.b2, w.b3]
-                    .iter()
-                    .all(|v| const_fact(facts, *v) == Some(0))
-            };
+            let narrow = |w: Word| [w.b1, w.b2, w.b3].iter().all(|v| const_of(*v) == Some(0));
             if narrow(lhs) && narrow(rhs) {
-                // Both operands are single bytes (sign bit clear, so signed
-                // and unsigned agree): a byte compare, which opt8's loop and
-                // putchar patterns understand.
                 match op {
                     Cmp32Op::Eq => Inst8Kind::Eq(lhs.b0, rhs.b0),
                     Cmp32Op::Ne => Inst8Kind::Ne(lhs.b0, rhs.b0),
                     Cmp32Op::Lt => Inst8Kind::LtU(lhs.b0, rhs.b0),
                     Cmp32Op::Ge => Inst8Kind::GeU(lhs.b0, rhs.b0),
                 }
-            } else if let (Some(a), Some(b)) = (
-                const_word_prefix(lhs, 3, facts),
-                const_word_prefix(rhs, 3, facts),
-            ) {
+            } else if let (Some(a), Some(b)) = (wp(lhs, 3), wp(rhs, 3)) {
                 let (a, b) = if signed {
                     ((a as i32) as i64, (b as i32) as i64)
                 } else {
@@ -224,11 +189,8 @@ fn simplify_kind(kind: Inst8Kind, facts: &HashMap<Val8, RegFact>) -> Inst8Kind {
                 kind
             }
         }
-        Inst8Kind::Sub32Borrow { lhs, rhs } => match (
-            const_word_prefix(lhs, 3, facts),
-            const_word_prefix(rhs, 3, facts),
-        ) {
-            (Some(a), Some(b)) => imm_kind((a < b) as u8),
+        Inst8Kind::Sub32Borrow { lhs, rhs } => match (wp(lhs, 3), wp(rhs, 3)) {
+            (Some(a), Some(b)) => imm_kind(u8::from(a < b)),
             _ => kind,
         },
         Inst8Kind::Sub(l, r) => match (const_of(l), const_of(r)) {
@@ -251,11 +213,21 @@ fn simplify_kind(kind: Inst8Kind, facts: &HashMap<Val8, RegFact>) -> Inst8Kind {
         }
         Inst8Kind::And8(l, r) => {
             let (l, r) = canon_comm(l, r);
-            simplify_and8(facts, l, r)
+            match (const_of(l), const_of(r)) {
+                (Some(a), Some(b)) => imm_kind(a & b),
+                (_, Some(0)) => imm_kind(0),
+                (_, Some(0xff)) => Inst8Kind::Copy(l),
+                _ => Inst8Kind::And8(l, r),
+            }
         }
         Inst8Kind::Or8(l, r) => {
             let (l, r) = canon_comm(l, r);
-            simplify_or8(facts, l, r)
+            match (const_of(l), const_of(r)) {
+                (Some(a), Some(b)) => imm_kind(a | b),
+                (_, Some(0)) => Inst8Kind::Copy(l),
+                (_, Some(0xff)) => imm_kind(0xff),
+                _ => Inst8Kind::Or8(l, r),
+            }
         }
         Inst8Kind::Xor8(l, r) => {
             let (l, r) = canon_comm(l, r);
@@ -264,95 +236,29 @@ fn simplify_kind(kind: Inst8Kind, facts: &HashMap<Val8, RegFact>) -> Inst8Kind {
                 _ => Inst8Kind::Xor8(l, r),
             }
         }
-        Inst8Kind::Eq(l, r) => {
-            let (l, r) = canon_comm(l, r);
-            if l == r {
-                return imm_kind(1);
-            }
-            match (const_of(l), const_of(r)) {
-                (Some(a), Some(b)) => imm_kind((a == b) as u8),
-                (_, Some(0)) if is_bool(l) => Inst8Kind::BoolNot(l),
-                (_, Some(1)) if is_bool(l) => Inst8Kind::Copy(l),
-                _ => Inst8Kind::Eq(l, r),
-            }
-        }
-        Inst8Kind::Ne(l, r) => {
-            let (l, r) = canon_comm(l, r);
-            if l == r {
-                return imm_kind(0);
-            }
-            match (const_of(l), const_of(r)) {
-                (Some(a), Some(b)) => imm_kind((a != b) as u8),
-                (_, Some(0)) if is_bool(l) => Inst8Kind::Copy(l),
-                (_, Some(1)) if is_bool(l) => Inst8Kind::BoolNot(l),
-                _ => Inst8Kind::Ne(l, r),
-            }
-        }
-        Inst8Kind::LtU(l, r) => match (const_of(l), const_of(r)) {
-            _ if l == r => imm_kind(0),
-            (Some(a), Some(b)) => imm_kind((a < b) as u8),
-            (_, Some(0)) => imm_kind(0),
-            (_, Some(1)) => Inst8Kind::Eq(l, Val8::imm(0)),
-            (Some(0), _) => Inst8Kind::Ne(r, Val8::imm(0)),
-            _ => kind,
-        },
-        Inst8Kind::GeU(l, r) => match (const_of(l), const_of(r)) {
-            _ if l == r => imm_kind(1),
-            (Some(a), Some(b)) => imm_kind((a >= b) as u8),
-            (_, Some(0)) => imm_kind(1),
-            (_, Some(1)) => Inst8Kind::Ne(l, Val8::imm(0)),
-            (Some(0), _) => Inst8Kind::Eq(r, Val8::imm(0)),
-            _ => kind,
-        },
+        Inst8Kind::Eq(l, r) => eq_ne(l, r, true),
+        Inst8Kind::Ne(l, r) => eq_ne(l, r, false),
+        Inst8Kind::LtU(l, r) => cmp_u8(l, r, true),
+        Inst8Kind::GeU(l, r) => cmp_u8(l, r, false),
         Inst8Kind::BoolAnd(op) => simplify_bool_nary(BoolOp::And, &op, facts),
         Inst8Kind::BoolOr(op) => simplify_bool_nary(BoolOp::Or, &op, facts),
-        Inst8Kind::BoolNot(v) => match const_of(v) {
-            Some(c) => imm_kind((c == 0) as u8),
-            None => kind,
-        },
+        Inst8Kind::BoolNot(v) => const_of(v).map_or(kind, |c| imm_kind(u8::from(c == 0))),
         Inst8Kind::Sel(c, t, f) => match const_of(c) {
             Some(0) => Inst8Kind::Copy(f),
             Some(_) => Inst8Kind::Copy(t),
-            None => {
-                if t == f {
-                    Inst8Kind::Copy(t)
-                } else if matches!(const_of(t), Some(1))
-                    && matches!(const_of(f), Some(0))
-                    && is_bool(c)
-                {
-                    Inst8Kind::Copy(c)
-                } else if matches!(const_of(t), Some(0))
-                    && matches!(const_of(f), Some(1))
-                    && is_bool(c)
-                {
-                    Inst8Kind::BoolNot(c)
-                } else {
-                    kind
-                }
-            }
+            None if t == f => Inst8Kind::Copy(t),
+            None if is_bool(c) => match (const_of(t), const_of(f)) {
+                (Some(1), Some(0)) => Inst8Kind::Copy(c),
+                (Some(0), Some(1)) => Inst8Kind::BoolNot(c),
+                _ => kind,
+            },
+            None => kind,
         },
         // Enable known true: degrade to an unconditional putchar.
         Inst8Kind::PutcharIf { val, enable } if const_of(enable).is_some_and(|c| c != 0) => {
             Inst8Kind::Putchar(val)
         }
-        Inst8Kind::GlobalSetByte { .. }
-        | Inst8Kind::LoadMem { .. }
-        | Inst8Kind::MemInc32 { .. }
-        | Inst8Kind::StoreMem { .. }
-        | Inst8Kind::Putchar(_)
-        | Inst8Kind::PutcharIf { .. }
-        | Inst8Kind::CsStore { .. }
-        | Inst8Kind::CsLoad { .. }
-        | Inst8Kind::CsStorePc { .. }
-        | Inst8Kind::CsLoadPc { .. }
-        | Inst8Kind::CsAlloc(_)
-        | Inst8Kind::CsFree(_)
-        | Inst8Kind::ExcFlagSet { .. }
-        | Inst8Kind::ExcFlagGet
-        | Inst8Kind::ExcTagSet { .. }
-        | Inst8Kind::ExcTagGet { .. }
-        | Inst8Kind::ExcPayloadSet { .. }
-        | Inst8Kind::ExcPayloadGet { .. } => kind,
+        _ => kind,
     }
 }
 
@@ -381,43 +287,14 @@ fn simplify_term(term: Terminator8, facts: &HashMap<Val8, RegFact>) -> Terminato
             targets,
             default,
         } => match const_fact(facts, index) {
-            Some(v) => {
-                let idx = usize::from(v);
-                let target = targets.get(idx).copied().unwrap_or(default);
-                Terminator8::Goto(target)
-            }
-            None => {
-                if targets.iter().all(|&pc| pc == default) {
-                    Terminator8::Goto(default)
-                } else {
-                    Terminator8::Switch {
-                        index,
-                        targets,
-                        default,
-                    }
-                }
-            }
+            Some(v) => Terminator8::Goto(targets.get(usize::from(v)).copied().unwrap_or(default)),
+            None if targets.iter().all(|&pc| pc == default) => Terminator8::Goto(default),
+            None => Terminator8::Switch {
+                index,
+                targets,
+                default,
+            },
         },
         _ => term,
-    }
-}
-
-fn simplify_or8(facts: &HashMap<Val8, RegFact>, lhs: Val8, rhs: Val8) -> Inst8Kind {
-    let const_of = |r: Val8| const_fact(facts, r);
-    match (const_of(lhs), const_of(rhs)) {
-        (Some(a), Some(b)) => imm_kind(a | b),
-        (_, Some(0)) => Inst8Kind::Copy(lhs),
-        (_, Some(0xff)) => imm_kind(0xff),
-        _ => Inst8Kind::Or8(lhs, rhs),
-    }
-}
-
-fn simplify_and8(facts: &HashMap<Val8, RegFact>, lhs: Val8, rhs: Val8) -> Inst8Kind {
-    let const_of = |r: Val8| const_fact(facts, r);
-    match (const_of(lhs), const_of(rhs)) {
-        (Some(a), Some(b)) => imm_kind(a & b),
-        (_, Some(0)) => imm_kind(0),
-        (_, Some(0xff)) => Inst8Kind::Copy(lhs),
-        _ => Inst8Kind::And8(lhs, rhs),
     }
 }

@@ -85,11 +85,7 @@ pub(super) fn drop_initial_stores(prog: &mut Ir8Program) {
     }
 
     let init_byte = |at: u32| prog.init_bytes.get(at as usize).copied().unwrap_or(0);
-    let idx: HashMap<Pc, usize> = prog.func_blocks[fi]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
+    let idx = pc_index_map(&prog.func_blocks[fi]);
 
     // Fixpoint over block entry states.
     let mut state_in: HashMap<Pc, Modified> = idx
@@ -167,9 +163,7 @@ pub(super) fn drop_initial_stores(prog: &mut Ir8Program) {
             continue;
         }
         let mut keep = vec![true; bb.insts.len()];
-        for k in removable {
-            keep[k] = false;
-        }
+        removable.into_iter().for_each(|k| keep[k] = false);
         filter_by_mask(&mut bb.insts, &keep);
     }
 }

@@ -142,6 +142,39 @@ fn regalloc_with(
     Ok(ir8)
 }
 
+fn for_each_block_reg(
+    blocks: &[BasicBlock8],
+    mut f: impl FnMut(Val8) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for bb in blocks {
+        for inst in &bb.insts {
+            for r in inst.defs().into_iter().chain(inst.uses()) {
+                f(r)?;
+            }
+        }
+        for r in bb.terminator.defs().into_iter().chain(bb.terminator.uses()) {
+            f(r)?;
+        }
+    }
+    Ok(())
+}
+
+fn rpo_for_blocks(blocks: &[BasicBlock8]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let pc_to_idx: HashMap<Pc, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let succ: Vec<Vec<usize>> = blocks
+        .iter()
+        .map(|b| {
+            b.terminator
+                .successors()
+                .into_iter()
+                .filter_map(|pc| pc_to_idx.get(&pc).copied())
+                .collect()
+        })
+        .collect();
+    let order = rpo_indices(&succ);
+    (succ, order)
+}
+
 fn build_owner_info(ir8: &Ir8Program) -> anyhow::Result<OwnerInfo> {
     let mut owner_by_vreg: HashMap<Val8, FuncId> = HashMap::new();
 
@@ -157,28 +190,12 @@ fn build_owner_info(ir8: &Ir8Program) -> anyhow::Result<OwnerInfo> {
     let fresh_start = local_cursor;
 
     for (func_id, blocks) in ir8.func_blocks.iter().enumerate() {
-        for bb in blocks {
-            for inst in &bb.insts {
-                for reg in inst
-                    .defs()
-                    .into_iter()
-                    .chain(inst.uses())
-                    .filter(|reg| reg.expect_vreg() >= fresh_start)
-                {
-                    assign_owner(&mut owner_by_vreg, reg, func_id)?;
-                }
-            }
-
-            for reg in bb
-                .terminator
-                .defs()
-                .into_iter()
-                .chain(bb.terminator.uses())
-                .filter(|reg| reg.expect_vreg() >= fresh_start)
-            {
+        for_each_block_reg(blocks, |reg| {
+            if reg.expect_vreg() >= fresh_start {
                 assign_owner(&mut owner_by_vreg, reg, func_id)?;
             }
-        }
+            Ok(())
+        })?;
     }
 
     Ok(OwnerInfo { owner_by_vreg })
@@ -209,31 +226,15 @@ fn collect_referenced_groups(
     let mut referenced = vec![HashSet::new(); ir8.func_blocks.len()];
 
     for blocks in &ir8.func_blocks {
-        for bb in blocks {
-            for reg in bb
-                .insts
-                .iter()
-                .flat_map(|i| i.defs().into_iter().chain(i.uses()))
-            {
-                if reg.expect_vreg() < VREG_START {
-                    continue;
-                }
+        for_each_block_reg(blocks, |reg| {
+            if reg.expect_vreg() >= VREG_START {
                 let func_id = owners
                     .owner_of(reg)
                     .with_context(|| format!("missing owner for vreg r{}", reg.expect_vreg()))?;
                 referenced[func_id].insert(group_of(reg));
             }
-
-            for reg in bb.terminator.defs().into_iter().chain(bb.terminator.uses()) {
-                if reg.expect_vreg() < VREG_START {
-                    continue;
-                }
-                let func_id = owners
-                    .owner_of(reg)
-                    .with_context(|| format!("missing owner for vreg r{}", reg.expect_vreg()))?;
-                referenced[func_id].insert(group_of(reg));
-            }
-        }
+            Ok(())
+        })?;
     }
 
     Ok(referenced)
@@ -244,27 +245,12 @@ fn liveness(blocks: &[BasicBlock8], func_id: FuncId, owners: &OwnerInfo) -> Vec<
     if n == 0 {
         return Vec::new();
     }
-
-    let pc_to_idx: HashMap<Pc, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-
-    let succ: Vec<Vec<usize>> = blocks
-        .iter()
-        .map(|block| {
-            block
-                .terminator
-                .successors()
-                .into_iter()
-                .filter_map(|pc| pc_to_idx.get(&pc).copied())
-                .collect()
-        })
-        .collect();
+    let (succ, order) = rpo_for_blocks(blocks);
 
     let (uses, defs): (Vec<HashSet<Val8>>, Vec<HashSet<Val8>>) = blocks
         .iter()
         .map(|b| block_use_def(b, func_id, owners))
         .unzip();
-
-    let order = rpo_indices(&succ);
 
     let mut live_in: Vec<HashSet<Val8>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<Val8>> = vec![HashSet::new(); n];
@@ -373,22 +359,20 @@ fn build_intervals(
     func_id: FuncId,
     owners: &OwnerInfo,
 ) -> IntervalBuild {
-    let pc_to_idx: HashMap<Pc, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    let succ: Vec<Vec<usize>> = blocks
-        .iter()
-        .map(|block| {
-            block
-                .terminator
-                .successors()
-                .into_iter()
-                .filter_map(|pc| pc_to_idx.get(&pc).copied())
-                .collect()
-        })
-        .collect();
-    let order = rpo_indices(&succ);
+    let (_, order) = rpo_for_blocks(blocks);
 
     let mut intervals: HashMap<Val8, Interval> = HashMap::new();
     let mut block_ranges = vec![(0u32, 0u32); blocks.len()];
+
+    let touch_all =
+        |regs: Vec<Val8>, intervals: &mut HashMap<Val8, Interval>, pos: u32, is_def: bool| {
+            for reg in regs
+                .into_iter()
+                .filter(|&reg| belongs_to_func(reg, func_id, owners))
+            {
+                touch_interval(intervals, reg, pos, is_def);
+            }
+        };
 
     let mut pos: u32 = 0;
     for &idx in &order {
@@ -398,45 +382,16 @@ fn build_intervals(
         for inst in &block.insts {
             let p = pos;
             pos += 1;
-
-            for reg in inst
-                .uses()
-                .into_iter()
-                .filter(|&reg| belongs_to_func(reg, func_id, owners))
-            {
-                touch_use(&mut intervals, reg, p);
-            }
-            for reg in inst
-                .defs()
-                .into_iter()
-                .filter(|&reg| belongs_to_func(reg, func_id, owners))
-            {
-                touch_def(&mut intervals, reg, p);
-            }
+            touch_all(inst.uses(), &mut intervals, p, false);
+            touch_all(inst.defs(), &mut intervals, p, true);
         }
 
         let p = pos;
         pos += 1;
+        touch_all(block.terminator.uses(), &mut intervals, p, false);
+        touch_all(block.terminator.defs(), &mut intervals, p, true);
 
-        for reg in block
-            .terminator
-            .uses()
-            .into_iter()
-            .filter(|&reg| belongs_to_func(reg, func_id, owners))
-        {
-            touch_use(&mut intervals, reg, p);
-        }
-        for reg in block
-            .terminator
-            .defs()
-            .into_iter()
-            .filter(|&reg| belongs_to_func(reg, func_id, owners))
-        {
-            touch_def(&mut intervals, reg, p);
-        }
-
-        let end = pos.saturating_sub(1);
-        block_ranges[idx] = (start, end);
+        block_ranges[idx] = (start, pos.saturating_sub(1));
     }
 
     for (i, live) in live_infos.iter().enumerate() {
@@ -463,20 +418,14 @@ fn build_intervals(
     }
 }
 
-fn touch_use(intervals: &mut HashMap<Val8, Interval>, reg: Val8, pos: u32) {
+fn touch_interval(intervals: &mut HashMap<Val8, Interval>, reg: Val8, pos: u32, is_def: bool) {
     let it = intervals.entry(reg).or_insert(Interval {
         start: pos,
         end: pos,
     });
-    it.end = it.end.max(pos);
-}
-
-fn touch_def(intervals: &mut HashMap<Val8, Interval>, reg: Val8, pos: u32) {
-    let it = intervals.entry(reg).or_insert(Interval {
-        start: pos,
-        end: pos,
-    });
-    it.start = it.start.min(pos);
+    if is_def {
+        it.start = it.start.min(pos);
+    }
     it.end = it.end.max(pos);
 }
 
@@ -748,21 +697,32 @@ fn map_inst_kind_vals(
     f: &mut impl FnMut(Val8) -> anyhow::Result<Val8>,
 ) -> anyhow::Result<()> {
     match kind {
-        Inst8Kind::Getchar { .. }
-        | Inst8Kind::RandomByte { .. }
-        | Inst8Kind::CsStorePc { .. }
-        | Inst8Kind::CsLoadPc { .. }
-        | Inst8Kind::CsAlloc(_)
-        | Inst8Kind::CsFree(_)
-        | Inst8Kind::GlobalGetByte { .. }
-        | Inst8Kind::CsLoad { .. } => {}
-
-        Inst8Kind::Copy(s) | Inst8Kind::BoolNot(s) | Inst8Kind::Putchar(s) => {
-            *s = f(*s)?;
+        Inst8Kind::Copy(s)
+        | Inst8Kind::BoolNot(s)
+        | Inst8Kind::Putchar(s)
+        | Inst8Kind::GlobalSetByte { val: s, .. }
+        | Inst8Kind::CsStore { val: s, .. }
+        | Inst8Kind::ExcFlagSet { val: s }
+        | Inst8Kind::ExcTagSet { val: s, .. }
+        | Inst8Kind::ExcPayloadSet { val: s, .. } => *s = f(*s)?,
+        Inst8Kind::PutcharIf { val: a, enable: b }
+        | Inst8Kind::Sub(a, b)
+        | Inst8Kind::MulLo(a, b)
+        | Inst8Kind::MulHi(a, b)
+        | Inst8Kind::And8(a, b)
+        | Inst8Kind::Or8(a, b)
+        | Inst8Kind::Xor8(a, b)
+        | Inst8Kind::Eq(a, b)
+        | Inst8Kind::Ne(a, b)
+        | Inst8Kind::LtU(a, b)
+        | Inst8Kind::GeU(a, b) => {
+            *a = f(*a)?;
+            *b = f(*b)?;
         }
-        Inst8Kind::PutcharIf { val, enable } => {
-            *val = f(*val)?;
-            *enable = f(*enable)?;
+        Inst8Kind::Sel(c, l, r) => {
+            *l = f(*l)?;
+            *r = f(*r)?;
+            *c = f(*c)?;
         }
         Inst8Kind::Add32Byte { lhs, rhs, lane }
         | Inst8Kind::Sub32Byte { lhs, rhs, lane }
@@ -771,39 +731,13 @@ fn map_inst_kind_vals(
             map_word_vals_through_lane(rhs, *lane, f)?;
         }
         Inst8Kind::DivRem32ConstByte { lhs, .. } => map_word_vals(lhs, f)?,
-        Inst8Kind::DivRem32Byte { lhs, rhs, .. } => {
+        Inst8Kind::DivRem32Byte { lhs, rhs, .. }
+        | Inst8Kind::Sub32Borrow { lhs, rhs }
+        | Inst8Kind::Cmp32 { lhs, rhs, .. } => {
             map_word_vals(lhs, f)?;
             map_word_vals(rhs, f)?;
         }
-        Inst8Kind::Sub32Borrow { lhs, rhs } | Inst8Kind::Cmp32 { lhs, rhs, .. } => {
-            map_word_vals(lhs, f)?;
-            map_word_vals(rhs, f)?;
-        }
-
-        Inst8Kind::Sub(l, r)
-        | Inst8Kind::MulLo(l, r)
-        | Inst8Kind::MulHi(l, r)
-        | Inst8Kind::And8(l, r)
-        | Inst8Kind::Or8(l, r)
-        | Inst8Kind::Xor8(l, r)
-        | Inst8Kind::Eq(l, r)
-        | Inst8Kind::Ne(l, r)
-        | Inst8Kind::LtU(l, r)
-        | Inst8Kind::GeU(l, r) => {
-            *l = f(*l)?;
-            *r = f(*r)?;
-        }
-        Inst8Kind::BoolAnd(op) | Inst8Kind::BoolOr(op) => {
-            *op = op.try_map_vals(&mut *f)?;
-        }
-        Inst8Kind::Sel(c, l, r) => {
-            *l = f(*l)?;
-            *r = f(*r)?;
-            *c = f(*c)?;
-        }
-        Inst8Kind::GlobalSetByte { val, .. } => {
-            *val = f(*val)?;
-        }
+        Inst8Kind::BoolAnd(op) | Inst8Kind::BoolOr(op) => *op = op.try_map_vals(&mut *f)?,
         Inst8Kind::LoadMem { addr, .. } | Inst8Kind::MemInc32 { addr, .. } => {
             addr.lo = f(addr.lo)?;
             addr.hi = f(addr.hi)?;
@@ -813,16 +747,17 @@ fn map_inst_kind_vals(
             addr.hi = f(addr.hi)?;
             *val = f(*val)?;
         }
-        Inst8Kind::CsStore { val, .. } => {
-            *val = f(*val)?;
-        }
-
-        Inst8Kind::ExcFlagSet { val }
-        | Inst8Kind::ExcTagSet { val, .. }
-        | Inst8Kind::ExcPayloadSet { val, .. } => {
-            *val = f(*val)?;
-        }
-        Inst8Kind::ExcFlagGet | Inst8Kind::ExcTagGet { .. } | Inst8Kind::ExcPayloadGet { .. } => {}
+        Inst8Kind::Getchar { .. }
+        | Inst8Kind::RandomByte { .. }
+        | Inst8Kind::CsStorePc { .. }
+        | Inst8Kind::CsLoadPc { .. }
+        | Inst8Kind::CsAlloc(_)
+        | Inst8Kind::CsFree(_)
+        | Inst8Kind::GlobalGetByte { .. }
+        | Inst8Kind::CsLoad { .. }
+        | Inst8Kind::ExcFlagGet
+        | Inst8Kind::ExcTagGet { .. }
+        | Inst8Kind::ExcPayloadGet { .. } => {}
     }
     Ok(())
 }
@@ -891,25 +826,12 @@ fn group_of(reg: Val8) -> GroupId {
 fn compact_physical_vregs(prog: &mut Ir8Program, max_phys_regs: u16) -> anyhow::Result<()> {
     let mut active = BTreeSet::new();
     for blocks in &prog.func_blocks {
-        for bb in blocks {
-            for inst in &bb.insts {
-                if let Some(dst) = inst.dst
-                    && dst.expect_vreg() >= VREG_START
-                {
-                    active.insert(dst.expect_vreg());
-                }
-                for r in inst.uses() {
-                    if r.expect_vreg() >= VREG_START {
-                        active.insert(r.expect_vreg());
-                    }
-                }
+        for_each_block_reg(blocks, |r| {
+            if r.expect_vreg() >= VREG_START {
+                active.insert(r.expect_vreg());
             }
-            for r in bb.terminator.defs().into_iter().chain(bb.terminator.uses()) {
-                if r.expect_vreg() >= VREG_START {
-                    active.insert(r.expect_vreg());
-                }
-            }
-        }
+            Ok(())
+        })?;
     }
 
     let active_count: u16 = active
@@ -968,23 +890,45 @@ mod tests {
 
     fn regs_in_func(blocks: &[BasicBlock8]) -> HashSet<Val8> {
         let mut out = HashSet::new();
-        for bb in blocks {
-            for inst in &bb.insts {
-                out.extend(inst.defs());
-                out.extend(inst.uses());
-            }
-            out.extend(bb.terminator.defs());
-            out.extend(bb.terminator.uses());
-        }
+        super::for_each_block_reg(blocks, |r| {
+            out.insert(r);
+            Ok(())
+        })
+        .unwrap();
         out
     }
 
-    fn regs_in_program(prog: &Ir8Program) -> HashSet<Val8> {
-        let mut out = HashSet::new();
-        for blocks in &prog.func_blocks {
-            out.extend(regs_in_func(blocks));
+    fn bb(id: u16, insts: Vec<Inst8>, terminator: Terminator8) -> BasicBlock8 {
+        BasicBlock8 {
+            id: Pc::new(id),
+            insts,
+            terminator,
         }
-        out
+    }
+
+    fn cp(dst: u16, src: Val8) -> Inst8 {
+        Inst8::with_dst(Val8::reg(dst), Inst8Kind::Copy(src))
+    }
+
+    fn mk_prog(
+        entry_func: u32,
+        num_vregs: u16,
+        func_blocks: Vec<Vec<BasicBlock8>>,
+        func_num_locals: Vec<u32>,
+        mem: usize,
+    ) -> Ir8Program {
+        let func_entries = func_blocks.iter().map(|b| b[0].id).collect();
+        Ir8Program {
+            entry_func,
+            num_vregs,
+            func_blocks,
+            func_entries,
+            func_num_locals,
+            cycles: vec![],
+            memory_end: mem as u32,
+            init_bytes: vec![0; mem],
+            global_init: vec![],
+        }
     }
 
     #[test]
@@ -999,65 +943,47 @@ mod tests {
 
     #[test]
     fn regalloc_separates_physical_banks_per_function() {
-        let f0_r0 = Val8::reg(8);
-        let f0_r1 = Val8::reg(9);
-        let f0_r2 = Val8::reg(10);
-        let f0_r3 = Val8::reg(11);
-        let f1_addr_lo = Val8::reg(12);
-        let f1_addr_hi = Val8::reg(13);
-
-        let func0 = vec![BasicBlock8 {
-            id: Pc::new(0),
-            insts: vec![
-                Inst8::with_dst(f0_r0, Inst8Kind::Copy(Val8::imm(1))),
-                Inst8::with_dst(f0_r1, Inst8Kind::Copy(Val8::imm(0))),
-                Inst8::with_dst(f0_r2, Inst8Kind::Copy(Val8::imm(0))),
-                Inst8::with_dst(f0_r3, Inst8Kind::Copy(Val8::imm(0))),
+        let r = Val8::reg;
+        let func0 = vec![bb(
+            0,
+            vec![
+                cp(8, Val8::imm(1)),
+                cp(9, Val8::imm(0)),
+                cp(10, Val8::imm(0)),
+                cp(11, Val8::imm(0)),
             ],
-            terminator: Terminator8::Return {
-                val: Some(ValueWords::one(Word::new(f0_r0, f0_r1, f0_r2, f0_r3))),
+            Terminator8::Return {
+                val: Some(ValueWords::one(Word::new(r(8), r(9), r(10), r(11)))),
             },
-        }];
-
+        )];
         let func1 = vec![
-            BasicBlock8 {
-                id: Pc::new(1000),
-                insts: vec![
-                    Inst8::with_dst(f1_addr_lo, Inst8Kind::Copy(Val8::imm(0))),
-                    Inst8::with_dst(f1_addr_hi, Inst8Kind::Copy(Val8::imm(0))),
-                ],
-                terminator: Terminator8::CallSetup {
+            bb(
+                1000,
+                vec![cp(12, Val8::imm(0)), cp(13, Val8::imm(0))],
+                Terminator8::CallSetup {
                     callee_entry: CallTarget::Pc(Pc::new(0)),
                     cont: Pc::new(1001),
                     args: vec![],
                     callee_arg_vregs: vec![],
                 },
-            },
-            BasicBlock8 {
-                id: Pc::new(1001),
-                insts: vec![Inst8::no_dst(Inst8Kind::StoreMem {
+            ),
+            bb(
+                1001,
+                vec![Inst8::no_dst(Inst8Kind::StoreMem {
                     base: 12,
-                    addr: Addr::new(f1_addr_lo, f1_addr_hi),
+                    addr: Addr::new(r(12), r(13)),
                     lane: 0,
-                    val: Val8::reg(0),
+                    val: r(0),
                 })],
-                terminator: Terminator8::Exit { val: None },
-            },
+                Terminator8::Exit { val: None },
+            ),
         ];
 
-        let prog = Ir8Program {
-            entry_func: 1,
-            num_vregs: 16,
-            func_blocks: vec![func0, func1],
-            func_entries: vec![Pc::new(0), Pc::new(1000)],
-            func_num_locals: vec![0, 0],
-            cycles: vec![],
-            memory_end: 64,
-            init_bytes: vec![0; 64],
-            global_init: vec![],
-        };
-
-        let out = regalloc(prog, DEFAULT_MAX_PHYS_REGS).expect("regalloc should succeed");
+        let out = regalloc(
+            mk_prog(1, 16, vec![func0, func1], vec![0, 0], 64),
+            DEFAULT_MAX_PHYS_REGS,
+        )
+        .expect("regalloc should succeed");
 
         let mut f0_regs = regs_in_func(&out.func_blocks[0]);
         let mut f1_regs = regs_in_func(&out.func_blocks[1]);
@@ -1073,152 +999,110 @@ mod tests {
 
     #[test]
     fn regalloc_compacts_physical_vregs_to_dense_range() {
-        let r_a = Val8::reg(8);
-        let r_b = Val8::reg(9);
-        let r_c = Val8::reg(20);
-        let r_d = Val8::reg(21);
-
-        let prog = Ir8Program {
-            entry_func: 0,
-            num_vregs: 28,
-            func_blocks: vec![vec![
-                BasicBlock8 {
-                    id: Pc::new(0),
-                    insts: vec![
-                        Inst8::with_dst(r_a, Inst8Kind::Copy(Val8::imm(1))),
-                        Inst8::with_dst(r_b, Inst8Kind::Copy(Val8::imm(2))),
-                        Inst8::with_dst(r_c, Inst8Kind::Sub(r_a, r_b)),
+        let r = Val8::reg;
+        let prog = mk_prog(
+            0,
+            28,
+            vec![vec![
+                bb(
+                    0,
+                    vec![
+                        cp(8, Val8::imm(1)),
+                        cp(9, Val8::imm(2)),
+                        Inst8::with_dst(r(20), Inst8Kind::Sub(r(8), r(9))),
                     ],
-                    terminator: Terminator8::Goto(Pc::new(1)),
-                },
-                BasicBlock8 {
-                    id: Pc::new(1),
-                    insts: vec![Inst8::with_dst(r_d, Inst8Kind::Copy(r_c))],
-                    terminator: Terminator8::Return {
-                        val: Some(ValueWords::one(Word::new(
-                            r_d,
-                            Val8::reg(0),
-                            Val8::reg(1),
-                            Val8::reg(2),
-                        ))),
+                    Terminator8::Goto(Pc::new(1)),
+                ),
+                bb(
+                    1,
+                    vec![cp(21, r(20))],
+                    Terminator8::Return {
+                        val: Some(ValueWords::one(Word::new(r(21), r(0), r(1), r(2)))),
                     },
-                },
+                ),
             ]],
-            func_entries: vec![Pc::new(0)],
-            func_num_locals: vec![0],
-            cycles: vec![],
-            memory_end: 0,
-            init_bytes: vec![],
-            global_init: vec![],
-        };
+            vec![0],
+            0,
+        );
 
         let out = regalloc(prog, DEFAULT_MAX_PHYS_REGS).expect("regalloc should succeed");
-        let mut regs: Vec<u16> = regs_in_program(&out)
-            .into_iter()
+        let mut regs: Vec<u16> = out
+            .func_blocks
+            .iter()
+            .flat_map(|b| regs_in_func(b))
             .map(|r| r.expect_vreg())
-            .filter(|idx| *idx >= 8)
+            .filter(|&idx| idx >= 8)
             .collect();
         regs.sort_unstable();
         regs.dedup();
-
-        let expected: Vec<u16> = (8..out.num_vregs).collect();
-        assert_eq!(regs, expected);
+        assert_eq!(regs, (8..out.num_vregs).collect::<Vec<u16>>());
     }
 
     #[test]
     fn regalloc_enforces_physical_register_limit_256() {
+        let r = Val8::reg;
         let mut insts = Vec::new();
         let mut args = Vec::new();
-        let mut next = 8u16;
-        for _ in 0..64 {
-            let b0 = Val8::reg(next);
-            let b1 = Val8::reg(next + 1);
-            let b2 = Val8::reg(next + 2);
-            let b3 = Val8::reg(next + 3);
-            next += 4;
-
-            insts.push(Inst8::with_dst(b0, Inst8Kind::Copy(Val8::imm(1))));
-            insts.push(Inst8::with_dst(b1, Inst8Kind::Copy(Val8::imm(2))));
-            insts.push(Inst8::with_dst(b2, Inst8Kind::Copy(Val8::imm(3))));
-            insts.push(Inst8::with_dst(b3, Inst8Kind::Copy(Val8::imm(4))));
-            args.push(Word::new(b0, b1, b2, b3));
+        for g in 0..64u16 {
+            let b = 8 + g * 4;
+            for i in 0..4 {
+                insts.push(cp(b + i, Val8::imm(i as u8 + 1)));
+            }
+            args.push(Word::new(r(b), r(b + 1), r(b + 2), r(b + 3)));
         }
 
-        let prog = Ir8Program {
-            entry_func: 0,
-            num_vregs: 264,
-            func_blocks: vec![vec![
-                BasicBlock8 {
-                    id: Pc::new(0),
+        let prog = mk_prog(
+            0,
+            264,
+            vec![vec![
+                bb(
+                    0,
                     insts,
-                    terminator: Terminator8::CallSetup {
+                    Terminator8::CallSetup {
                         callee_entry: CallTarget::Pc(Pc::new(0)),
                         cont: Pc::new(1),
                         args,
                         callee_arg_vregs: vec![],
                     },
-                },
-                BasicBlock8 {
-                    id: Pc::new(1),
-                    insts: vec![],
-                    terminator: Terminator8::Exit { val: None },
-                },
+                ),
+                bb(1, vec![], Terminator8::Exit { val: None }),
             ]],
-            func_entries: vec![Pc::new(0)],
-            func_num_locals: vec![0],
-            cycles: vec![],
-            memory_end: 0,
-            init_bytes: vec![],
-            global_init: vec![],
-        };
+            vec![0],
+            0,
+        );
 
-        let err = match regalloc(prog, DEFAULT_MAX_PHYS_REGS) {
-            Ok(_) => panic!("regalloc should fail when exceeding 256 registers"),
-            Err(err) => err,
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("physical register limit exceeded"));
+        let err = regalloc(prog, DEFAULT_MAX_PHYS_REGS)
+            .err()
+            .expect("regalloc should fail when exceeding 256 registers");
+        assert!(err.to_string().contains("physical register limit exceeded"));
     }
 
     #[test]
     fn regalloc_ignores_dead_high_lanes_in_projected_byte_ops() {
-        let prog = Ir8Program {
-            entry_func: 0,
-            num_vregs: 16,
-            func_blocks: vec![vec![BasicBlock8 {
-                id: Pc::new(0),
-                insts: vec![
-                    Inst8::with_dst(Val8::reg(4), Inst8Kind::Copy(Val8::imm(1))),
+        let r = Val8::reg;
+        let prog = mk_prog(
+            0,
+            16,
+            vec![vec![bb(
+                0,
+                vec![
+                    cp(4, Val8::imm(1)),
                     Inst8::with_dst(
-                        Val8::reg(5),
+                        r(5),
                         Inst8Kind::Add32Byte {
-                            lhs: Word::new(
-                                Val8::reg(4),
-                                Val8::reg(12),
-                                Val8::reg(13),
-                                Val8::reg(14),
-                            ),
+                            lhs: Word::new(r(4), r(12), r(13), r(14)),
                             rhs: Word::from_u32_imm(2),
                             lane: 0,
                         },
                     ),
                 ],
-                terminator: Terminator8::Exit {
-                    val: Some(ValueWords::one(Word::new(
-                        Val8::reg(5),
-                        Val8::imm(0),
-                        Val8::imm(0),
-                        Val8::imm(0),
-                    ))),
+                Terminator8::Exit {
+                    val: Some(ValueWords::one(Word::narrow(r(5)))),
                 },
-            }]],
-            func_entries: vec![Pc::new(0)],
-            func_num_locals: vec![1],
-            cycles: vec![],
-            memory_end: 0,
-            init_bytes: vec![],
-            global_init: vec![],
-        };
+            )]],
+            vec![1],
+            0,
+        );
 
         regalloc(prog, DEFAULT_MAX_PHYS_REGS)
             .expect("regalloc should ignore dead projected-byte lanes");

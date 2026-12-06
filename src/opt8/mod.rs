@@ -12,13 +12,65 @@ mod tests;
 use bool::combine_boolean_chains;
 use initstore::drop_initial_stores;
 use instcombine::instcombine;
-use instsimplify::InstSimplify;
+use instsimplify::instsimplify;
 use meminc::fuse_mem_inc;
 use rewrite::*;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+
+pub(super) fn drop_self_copies(insts: &mut Vec<Inst8>) -> bool {
+    let old = insts.len();
+    insts.retain(|i| !matches!(i.kind, Inst8Kind::Copy(s) if i.dst == Some(s)));
+    insts.len() != old
+}
+
+pub(super) fn pc_index_map(blocks: &[BasicBlock8]) -> HashMap<Pc, usize> {
+    blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect()
+}
+
+fn pred_counts(blocks: &[BasicBlock8], pc_to_idx: &HashMap<Pc, usize>) -> Vec<usize> {
+    let mut counts = vec![0usize; blocks.len()];
+    for bb in blocks {
+        for succ in bb.terminator.successors() {
+            if let Some(&to) = pc_to_idx.get(&succ) {
+                counts[to] += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn entry_pc(prog: &Ir8Program, func_id: usize) -> Option<Pc> {
+    prog.func_entries
+        .get(func_id)
+        .copied()
+        .or_else(|| prog.func_blocks[func_id].first().map(|b| b.id))
+}
+
+fn sweep_dead_copies(blocks: &mut [BasicBlock8]) -> bool {
+    let use_counts = collect_use_counts(blocks);
+    let mut changed = false;
+    for bb in blocks.iter_mut() {
+        let old = bb.insts.len();
+        bb.insts.retain(|inst| {
+            let Some(dst) = inst.dst else { return true };
+            match inst.kind {
+                Inst8Kind::Copy(src) if src == dst => false,
+                Inst8Kind::Copy(_)
+                    if dst.expect_vreg() >= VREG_START
+                        && use_counts.get(&dst).copied().unwrap_or(0) == 0 =>
+                {
+                    false
+                }
+                _ => true,
+            }
+        });
+        changed |= bb.insts.len() != old;
+    }
+    changed
+}
 
 fn filter_by_mask<T>(items: &mut Vec<T>, keep: &[bool]) {
     let mut i = 0;
@@ -213,45 +265,21 @@ fn multi_def_zero_fold_func(blocks: &mut [BasicBlock8]) -> bool {
     }
 
     rewrite_blocks_with_subst(blocks, &subst);
-
-    let use_counts = collect_use_counts(blocks);
-    for bb in blocks.iter_mut() {
-        bb.insts.retain(|inst| {
-            let Some(dst) = inst.dst else {
-                return true;
-            };
-            match inst.kind {
-                Inst8Kind::Copy(src) if src == dst => false,
-                Inst8Kind::Copy(_)
-                    if dst.expect_vreg() >= VREG_START
-                        && use_counts.get(&dst).copied().unwrap_or(0) == 0 =>
-                {
-                    false
-                }
-                _ => true,
-            }
-        });
-    }
-
+    sweep_dead_copies(blocks);
     true
 }
 
 fn copy_elim(prog: &mut Ir8Program) -> bool {
     let mut changed = false;
-
-    for func_id in 0..prog.func_blocks.len() {
-        let mut inst_simplify = InstSimplify::default();
+    for blocks in &mut prog.func_blocks {
         for _ in 0..MAX_COPY_ELIM_FUNC_ITERS {
-            let mut func_changed = false;
-            func_changed |= eliminate_global_copies(&mut prog.func_blocks[func_id]);
-            func_changed |= inst_simplify.run(&mut prog.func_blocks[func_id]);
+            let func_changed = eliminate_global_copies(blocks) | instsimplify(blocks);
             if !func_changed {
                 break;
             }
             changed = true;
         }
     }
-
     changed
 }
 
@@ -317,29 +345,7 @@ fn eliminate_global_copies(blocks: &mut [BasicBlock8]) -> bool {
         rewrite_blocks_with_subst(blocks, &subst);
         changed = true;
     }
-
-    let use_counts = collect_use_counts(blocks);
-    for bb in blocks.iter_mut() {
-        let old_len = bb.insts.len();
-        bb.insts.retain(|inst| {
-            let Some(dst) = inst.dst else {
-                return true;
-            };
-            match inst.kind {
-                Inst8Kind::Copy(src) if src == dst => false,
-                Inst8Kind::Copy(_)
-                    if dst.expect_vreg() >= VREG_START
-                        && use_counts.get(&dst).copied().unwrap_or(0) == 0 =>
-                {
-                    false
-                }
-                _ => true,
-            }
-        });
-        changed |= bb.insts.len() != old_len;
-    }
-
-    changed
+    changed | sweep_dead_copies(blocks)
 }
 
 fn dead_code_elim(prog: &mut Ir8Program) -> bool {
@@ -356,7 +362,7 @@ fn dce_function(blocks: &mut [BasicBlock8]) -> bool {
         return false;
     }
 
-    let pc_to_idx: HashMap<Pc, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let pc_to_idx = pc_index_map(blocks);
     let succ: Vec<Vec<usize>> = blocks
         .iter()
         .map(|block| {
@@ -382,12 +388,12 @@ fn dce_function(blocks: &mut [BasicBlock8]) -> bool {
             }
 
             let mut live = out.clone();
-            term_uses(&blocks[i].terminator, &mut live);
+            live.extend(blocks[i].terminator.uses());
             for inst in blocks[i].insts.iter().rev() {
                 if let Some(dst) = inst.dst {
                     live.remove(&dst);
                 }
-                inst_uses(&inst.kind, &mut live);
+                live.extend(inst.uses());
             }
 
             if live_in[i] != live || live_out[i] != out {
@@ -401,7 +407,7 @@ fn dce_function(blocks: &mut [BasicBlock8]) -> bool {
     let mut any_removed = false;
     for (i, bb) in blocks.iter_mut().enumerate() {
         let mut live = live_out[i].clone();
-        term_uses(&bb.terminator, &mut live);
+        live.extend(bb.terminator.uses());
 
         let mut keep = vec![true; bb.insts.len()];
         for idx in (0..bb.insts.len()).rev() {
@@ -419,7 +425,7 @@ fn dce_function(blocks: &mut [BasicBlock8]) -> bool {
                 continue;
             }
 
-            inst_uses(&inst.kind, &mut live);
+            live.extend(inst.uses());
         }
 
         if keep.iter().all(|&k| k) {
@@ -437,20 +443,13 @@ fn remove_unreachable_blocks(prog: &mut Ir8Program) -> bool {
     let mut changed = false;
 
     for func_id in 0..prog.func_blocks.len() {
-        let entry_pc = prog
-            .func_entries
-            .get(func_id)
-            .copied()
-            .or_else(|| prog.func_blocks[func_id].first().map(|b| b.id));
-
+        let ep = entry_pc(prog, func_id);
         let blocks = &mut prog.func_blocks[func_id];
         if blocks.is_empty() {
             continue;
         }
-
-        let pc_to_idx: HashMap<Pc, usize> =
-            blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        let Some(entry_idx) = entry_pc.and_then(|pc| pc_to_idx.get(&pc).copied()) else {
+        let pc_to_idx = pc_index_map(blocks);
+        let Some(entry_idx) = ep.and_then(|pc| pc_to_idx.get(&pc).copied()) else {
             continue;
         };
 
@@ -504,22 +503,16 @@ fn predicate_branch_putchar_once(blocks: &mut [BasicBlock8], next_vreg: &mut u16
     if blocks.len() < 2 {
         return false;
     }
-    let pc_to_idx: HashMap<Pc, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-
-    let mut term_pred_count = vec![0usize; blocks.len()];
-    let mut cs_store_pc_ref: HashSet<Pc> = HashSet::new();
-    for bb in blocks.iter() {
-        for succ in bb.terminator.successors() {
-            if let Some(&to) = pc_to_idx.get(&succ) {
-                term_pred_count[to] += 1;
-            }
-        }
-        for inst in &bb.insts {
-            if let Inst8Kind::CsStorePc { val, .. } = inst.kind {
-                cs_store_pc_ref.insert(val);
-            }
-        }
-    }
+    let pc_to_idx = pc_index_map(blocks);
+    let term_pred_count = pred_counts(blocks, &pc_to_idx);
+    let cs_store_pc_ref: HashSet<Pc> = blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst.kind {
+            Inst8Kind::CsStorePc { val, .. } => Some(val),
+            _ => None,
+        })
+        .collect();
 
     for i in 0..blocks.len() {
         let Terminator8::Branch {
@@ -615,11 +608,11 @@ struct PrintLoopShape {
     load_base: u16,
     load_addr: Addr,
     load_dst: Val8,
-    alias_load_idxs: Vec<usize>,
+    alias_dsts: Vec<Val8>,
+    special_idxs: HashSet<usize>,
     putchar_entries: Vec<PutcharEntry>,
     first_putchar_idx: usize,
     dep_idxs: Vec<usize>,
-    counter_inc_idxs: [usize; 4],
     counter: Word,
     self_pc: Pc,
     exit_pc: Pc,
@@ -640,93 +633,14 @@ struct SlotVals {
     rename: HashMap<Val8, Val8>,
 }
 
-fn rename_val(v: Val8, rename: &HashMap<Val8, Val8>) -> Val8 {
-    rename.get(&v).copied().unwrap_or(v)
+fn alloc_vreg(next_vreg: &mut u16) -> Val8 {
+    let v = Val8::reg(*next_vreg);
+    *next_vreg += 1;
+    v
 }
 
-fn rename_inst_kind(kind: &Inst8Kind, rename: &HashMap<Val8, Val8>) -> Inst8Kind {
-    let r = |v: Val8| rename_val(v, rename);
-    let rw = |w: Word| Word::new(r(w.b0), r(w.b1), r(w.b2), r(w.b3));
-    let ra = |a: Addr| Addr::new(r(a.lo), r(a.hi));
-    match kind {
-        Inst8Kind::Copy(v) => Inst8Kind::Copy(r(*v)),
-        Inst8Kind::BoolNot(v) => Inst8Kind::BoolNot(r(*v)),
-        Inst8Kind::Sub(a, b) => Inst8Kind::Sub(r(*a), r(*b)),
-        Inst8Kind::MulLo(a, b) => Inst8Kind::MulLo(r(*a), r(*b)),
-        Inst8Kind::MulHi(a, b) => Inst8Kind::MulHi(r(*a), r(*b)),
-        Inst8Kind::And8(a, b) => Inst8Kind::And8(r(*a), r(*b)),
-        Inst8Kind::Or8(a, b) => Inst8Kind::Or8(r(*a), r(*b)),
-        Inst8Kind::Xor8(a, b) => Inst8Kind::Xor8(r(*a), r(*b)),
-        Inst8Kind::Eq(a, b) => Inst8Kind::Eq(r(*a), r(*b)),
-        Inst8Kind::Ne(a, b) => Inst8Kind::Ne(r(*a), r(*b)),
-        Inst8Kind::LtU(a, b) => Inst8Kind::LtU(r(*a), r(*b)),
-        Inst8Kind::GeU(a, b) => Inst8Kind::GeU(r(*a), r(*b)),
-        Inst8Kind::Sel(c, t, f) => Inst8Kind::Sel(r(*c), r(*t), r(*f)),
-        Inst8Kind::BoolAnd(nary) => Inst8Kind::BoolAnd(nary.map_vals(&r)),
-        Inst8Kind::BoolOr(nary) => Inst8Kind::BoolOr(nary.map_vals(r)),
-        Inst8Kind::Add32Byte { lhs, rhs, lane } => Inst8Kind::Add32Byte {
-            lhs: rw(*lhs),
-            rhs: rw(*rhs),
-            lane: *lane,
-        },
-        Inst8Kind::Mul32Byte { lhs, rhs, lane } => Inst8Kind::Mul32Byte {
-            lhs: rw(*lhs),
-            rhs: rw(*rhs),
-            lane: *lane,
-        },
-        Inst8Kind::Sub32Byte { lhs, rhs, lane } => Inst8Kind::Sub32Byte {
-            lhs: rw(*lhs),
-            rhs: rw(*rhs),
-            lane: *lane,
-        },
-        Inst8Kind::Sub32Borrow { lhs, rhs } => Inst8Kind::Sub32Borrow {
-            lhs: rw(*lhs),
-            rhs: rw(*rhs),
-        },
-        Inst8Kind::DivRem32ConstByte {
-            lhs,
-            denom,
-            signed,
-            rem,
-            lane,
-        } => Inst8Kind::DivRem32ConstByte {
-            lhs: rw(*lhs),
-            denom: *denom,
-            signed: *signed,
-            rem: *rem,
-            lane: *lane,
-        },
-        Inst8Kind::DivRem32Byte {
-            lhs,
-            rhs,
-            signed,
-            rem,
-            lane,
-        } => Inst8Kind::DivRem32Byte {
-            lhs: rw(*lhs),
-            rhs: rw(*rhs),
-            signed: *signed,
-            rem: *rem,
-            lane: *lane,
-        },
-        Inst8Kind::Cmp32 {
-            op,
-            lhs,
-            rhs,
-            signed,
-        } => Inst8Kind::Cmp32 {
-            op: *op,
-            lhs: rw(*lhs),
-            rhs: rw(*rhs),
-            signed: *signed,
-        },
-        Inst8Kind::LoadMem { base, addr, lane } => Inst8Kind::LoadMem {
-            base: *base,
-            addr: ra(*addr),
-            lane: *lane,
-        },
-        other => *other,
-    }
+fn rename_val(v: Val8, rename: &HashMap<Val8, Val8>) -> Val8 {
+    rename.get(&v).copied().unwrap_or(v)
 }
 
 fn analyze_print_loop(bb: &BasicBlock8) -> Option<PrintLoopShape> {
@@ -930,11 +844,11 @@ fn analyze_print_loop(bb: &BasicBlock8) -> Option<PrintLoopShape> {
         load_base,
         load_addr,
         load_dst,
-        alias_load_idxs,
+        alias_dsts,
+        special_idxs,
         putchar_entries,
         first_putchar_idx,
         dep_idxs,
-        counter_inc_idxs,
         counter,
         self_pc: if_true,
         exit_pc: if_false,
@@ -1047,74 +961,33 @@ fn rewrite_print_loop(
     shape: &PrintLoopShape,
     next_vreg: &mut u16,
 ) -> BasicBlock8 {
-    let mut alloc = || {
-        let v = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        v
-    };
-
-    let c2 = alloc();
-    let c3 = alloc();
-    let c4 = alloc();
-    let n1 = alloc();
-    let e2 = alloc();
-    let e3 = alloc();
-    let e4 = alloc();
-    let combined = alloc();
-
+    let [c2, c3, c4, n1, e2, e3, e4, combined] = std::array::from_fn(|_| alloc_vreg(next_vreg));
     let zero = Val8::imm(0);
     let four = Word::from_u32_imm(4);
     let mk_and = |dst: Val8, vals: &[Val8]| {
         Inst8::with_dst(dst, bool::make_bool_kind(bool::BoolOp::And, vals).unwrap())
     };
 
-    // Build rename maps for each slot.
-    let alias_dsts: Vec<Val8> = shape
-        .alias_load_idxs
-        .iter()
-        .filter_map(|&i| bb.insts[i].dst)
-        .collect();
-
-    let mut slot_vals: [SlotVals; 4] = std::array::from_fn(|_| SlotVals {
-        loaded: zero,
+    let mut slot_vals: [SlotVals; 4] = [shape.load_dst, c2, c3, c4].map(|loaded| SlotVals {
+        loaded,
         rename: HashMap::new(),
     });
-    let mut slot0_rename = HashMap::new();
-    for &ad in &alias_dsts {
-        slot0_rename.insert(ad, shape.load_dst);
+    for &ad in &shape.alias_dsts {
+        slot_vals[0].rename.insert(ad, shape.load_dst);
     }
-    slot_vals[0] = SlotVals {
-        loaded: shape.load_dst,
-        rename: slot0_rename,
-    };
-    slot_vals[1] = SlotVals {
-        loaded: c2,
-        rename: HashMap::new(),
-    };
-    slot_vals[2] = SlotVals {
-        loaded: c3,
-        rename: HashMap::new(),
-    };
-    slot_vals[3] = SlotVals {
-        loaded: c4,
-        rename: HashMap::new(),
-    };
-
-    // For slots 1-3, build rename map: load_dst -> c_i, aliases -> c_i.
-    for sv in slot_vals.iter_mut().skip(1) {
+    for sv in &mut slot_vals[1..] {
         sv.rename.insert(shape.load_dst, sv.loaded);
-        for &ad in &alias_dsts {
+        for &ad in &shape.alias_dsts {
             sv.rename.insert(ad, sv.loaded);
         }
     }
 
-    // Clone dependent instructions for slots 1-3 (slot 0 uses originals).
     let mut slot_dep_insts: [Vec<Inst8>; 4] = std::array::from_fn(|_| Vec::new());
     for slot in 1..4 {
         for &dep_idx in &shape.dep_idxs {
             let inst = &bb.insts[dep_idx];
-            let new_dst = alloc();
-            let new_kind = rename_inst_kind(&inst.kind, &slot_vals[slot].rename);
+            let new_dst = alloc_vreg(next_vreg);
+            let new_kind = map_kind(inst.kind, |v| rename_val(v, &slot_vals[slot].rename));
             slot_dep_insts[slot].push(Inst8::with_dst(new_dst, new_kind));
             if let Some(old_dst) = inst.dst {
                 slot_vals[slot].rename.insert(old_dst, new_dst);
@@ -1122,152 +995,53 @@ fn rewrite_print_loop(
         }
     }
 
-    // Build set of special indices to skip during pass-through.
-    let mut special: HashSet<usize> = HashSet::new();
-    special.insert(shape.load_idx);
-    for &ai in &shape.alias_load_idxs {
-        special.insert(ai);
-    }
-    for pe in &shape.putchar_entries {
-        special.insert(pe.idx);
-    }
-    for &ci in &shape.counter_inc_idxs {
-        special.insert(ci);
-    }
-
-    let emit_loads = |new_insts: &mut Vec<Inst8>| {
-        let base = shape.load_base;
-        new_insts.push(Inst8::with_dst(
-            shape.load_dst,
-            Inst8Kind::LoadMem {
-                base,
-                addr: shape.load_addr,
-                lane: 0,
-            },
-        ));
-        for &(dst, off) in &[(c2, 1u16), (c3, 2), (c4, 3)] {
-            new_insts.push(Inst8::with_dst(
-                dst,
-                Inst8Kind::LoadMem {
-                    base: base + off,
-                    addr: shape.load_addr,
-                    lane: 0,
-                },
-            ));
-        }
-    };
-
-    let emit_alive_null_term = |new_insts: &mut Vec<Inst8>, next_vreg: &mut u16| {
-        let n2 = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        let n3 = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        let n4 = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        new_insts.push(Inst8::with_dst(n1, Inst8Kind::Ne(shape.load_dst, zero)));
-        new_insts.push(Inst8::with_dst(n2, Inst8Kind::Ne(c2, zero)));
-        new_insts.push(Inst8::with_dst(n3, Inst8Kind::Ne(c3, zero)));
-        new_insts.push(Inst8::with_dst(n4, Inst8Kind::Ne(c4, zero)));
-        new_insts.push(mk_and(e2, &[n1, n2]));
-        new_insts.push(mk_and(e3, &[n1, n2, n3]));
-        new_insts.push(mk_and(e4, &[n1, n2, n3, n4]));
-    };
-
-    let emit_alive_bounded = |new_insts: &mut Vec<Inst8>, next_vreg: &mut u16, end_word: Word| {
-        // remaining = end - counter (16-bit)
-        let rem_lo = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        let rem_hi = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        new_insts.push(Inst8::with_dst(
-            rem_lo,
-            Inst8Kind::Sub32Byte {
-                lhs: end_word,
-                rhs: shape.counter,
-                lane: 0,
-            },
-        ));
-        new_insts.push(Inst8::with_dst(
-            rem_hi,
-            Inst8Kind::Sub32Byte {
-                lhs: end_word,
-                rhs: shape.counter,
-                lane: 1,
-            },
-        ));
-        let hi_nz = Val8::reg(*next_vreg);
-        *next_vreg += 1;
-        new_insts.push(Inst8::with_dst(hi_nz, Inst8Kind::Ne(rem_hi, zero)));
-        // alive_i = hi_nz OR (rem_lo >= i+1)
-        // rem_lo >= k  <==>  NOT lt_u(rem_lo, k)
-        for (alive_dst, k) in [(e2, 2u8), (e3, 3), (e4, 4)] {
-            let lt_k = Val8::reg(*next_vreg);
-            *next_vreg += 1;
-            let ge_k = Val8::reg(*next_vreg);
-            *next_vreg += 1;
-            new_insts.push(Inst8::with_dst(lt_k, Inst8Kind::LtU(rem_lo, Val8::imm(k))));
-            new_insts.push(Inst8::with_dst(ge_k, Inst8Kind::Eq(lt_k, zero)));
-            new_insts.push(Inst8::with_dst(
-                alive_dst,
-                Inst8Kind::BoolOr(BoolNary8::from_vals(&[hi_nz, ge_k]).unwrap()),
-            ));
-        }
-        // n1 is always true for bounded loops (loop entry guarantees slot 0).
-        new_insts.push(Inst8::with_dst(n1, Inst8Kind::Copy(Val8::imm(1))));
-    };
-
-    let emit_putchar_group = |new_insts: &mut Vec<Inst8>,
-                              next_vreg: &mut u16,
-                              slot_dep_insts: &[Vec<Inst8>; 4]| {
-        let alive = [n1, e2, e3, e4];
-        for slot in 0..4usize {
-            // Emit cloned dependent instructions for this slot.
-            if slot > 0 {
-                for inst in &slot_dep_insts[slot] {
-                    new_insts.push(inst.clone());
-                }
-            }
-            for pe in &shape.putchar_entries {
-                let val = rename_val(pe.val, &slot_vals[slot].rename);
-                if slot == 0 {
-                    // Slot 0: emit as original (no alive gating).
-                    match pe.enable {
-                        Some(en) => {
-                            new_insts.push(Inst8::no_dst(Inst8Kind::PutcharIf { val, enable: en }));
-                        }
-                        None => {
-                            new_insts.push(Inst8::no_dst(Inst8Kind::Putchar(val)));
-                        }
-                    }
-                } else {
-                    let base_alive = alive[slot];
-                    let enable = match pe.enable {
-                        Some(en) => {
-                            let renamed_en = rename_val(en, &slot_vals[slot].rename);
-                            let g = Val8::reg(*next_vreg);
-                            *next_vreg += 1;
-                            new_insts.push(mk_and(g, &[base_alive, renamed_en]));
-                            g
-                        }
-                        None => base_alive,
-                    };
-                    new_insts.push(Inst8::no_dst(Inst8Kind::PutcharIf { val, enable }));
-                }
-            }
-        }
-    };
-
-    let mut new_insts: Vec<Inst8> = Vec::with_capacity(bb.insts.len() + 40);
+    let mut new_insts = Vec::with_capacity(bb.insts.len() + 40);
     for (idx, inst) in bb.insts.iter().enumerate() {
         if idx == shape.load_idx {
-            emit_loads(&mut new_insts);
-            match shape.bound_end {
-                Some(end_word) => {
-                    emit_alive_bounded(&mut new_insts, next_vreg, end_word);
+            for (off, dst) in [shape.load_dst, c2, c3, c4].into_iter().enumerate() {
+                new_insts.push(Inst8::with_dst(
+                    dst,
+                    Inst8Kind::LoadMem {
+                        base: shape.load_base + off as u16,
+                        addr: shape.load_addr,
+                        lane: 0,
+                    },
+                ));
+            }
+            if let Some(end_word) = shape.bound_end {
+                let [rem_lo, rem_hi] = [0u8, 1].map(|lane| {
+                    let dst = alloc_vreg(next_vreg);
+                    new_insts.push(Inst8::with_dst(
+                        dst,
+                        Inst8Kind::Sub32Byte {
+                            lhs: end_word,
+                            rhs: shape.counter,
+                            lane,
+                        },
+                    ));
+                    dst
+                });
+                let hi_nz = alloc_vreg(next_vreg);
+                new_insts.push(Inst8::with_dst(hi_nz, Inst8Kind::Ne(rem_hi, zero)));
+                for (alive_dst, k) in [(e2, 2u8), (e3, 3), (e4, 4)] {
+                    let lt_k = alloc_vreg(next_vreg);
+                    let ge_k = alloc_vreg(next_vreg);
+                    new_insts.push(Inst8::with_dst(lt_k, Inst8Kind::LtU(rem_lo, Val8::imm(k))));
+                    new_insts.push(Inst8::with_dst(ge_k, Inst8Kind::Eq(lt_k, zero)));
+                    new_insts.push(Inst8::with_dst(
+                        alive_dst,
+                        Inst8Kind::BoolOr(BoolNary8::from_vals(&[hi_nz, ge_k]).unwrap()),
+                    ));
                 }
-                None => {
-                    emit_alive_null_term(&mut new_insts, next_vreg);
+                new_insts.push(Inst8::with_dst(n1, Inst8Kind::Copy(Val8::imm(1))));
+            } else {
+                let [n2, n3, n4] = std::array::from_fn(|_| alloc_vreg(next_vreg));
+                for (dst, src) in [(n1, shape.load_dst), (n2, c2), (n3, c3), (n4, c4)] {
+                    new_insts.push(Inst8::with_dst(dst, Inst8Kind::Ne(src, zero)));
                 }
+                new_insts.push(mk_and(e2, &[n1, n2]));
+                new_insts.push(mk_and(e3, &[n1, n2, n3]));
+                new_insts.push(mk_and(e4, &[n1, n2, n3, n4]));
             }
             if shape.put_before_load {
                 for (val, enable) in [(shape.load_dst, n1), (c2, e2), (c3, e3)] {
@@ -1289,11 +1063,36 @@ fn rewrite_print_loop(
                     shape.putchar_entries[0].val,
                 )));
             } else {
-                emit_putchar_group(&mut new_insts, next_vreg, &slot_dep_insts);
+                let alive = [n1, e2, e3, e4];
+                for slot in 0..4usize {
+                    if slot > 0 {
+                        new_insts.extend(slot_dep_insts[slot].iter().cloned());
+                    }
+                    for pe in &shape.putchar_entries {
+                        let val = rename_val(pe.val, &slot_vals[slot].rename);
+                        let enable = if slot == 0 {
+                            pe.enable
+                        } else {
+                            Some(match pe.enable {
+                                Some(en) => {
+                                    let renamed_en = rename_val(en, &slot_vals[slot].rename);
+                                    let g = alloc_vreg(next_vreg);
+                                    new_insts.push(mk_and(g, &[alive[slot], renamed_en]));
+                                    g
+                                }
+                                None => alive[slot],
+                            })
+                        };
+                        new_insts.push(Inst8::no_dst(match enable {
+                            Some(enable) => Inst8Kind::PutcharIf { val, enable },
+                            None => Inst8Kind::Putchar(val),
+                        }));
+                    }
+                }
             }
             continue;
         }
-        if special.contains(&idx) {
+        if shape.special_idxs.contains(&idx) {
             if let Inst8Kind::Add32Byte { lane, .. } = inst.kind {
                 new_insts.push(Inst8::with_dst(
                     inst.dst.unwrap(),
@@ -1309,23 +1108,10 @@ fn rewrite_print_loop(
         new_insts.push(inst.clone());
     }
 
-    // Combined loop exit condition.
-    if shape.bound_end.is_some() {
-        // For bounded loops, the original branch condition computes
-        // (post_inc_counter < end). After changing +1 to +4, this
-        // already tests (ptr+4 < end). AND with e4 is NOT needed
-        // because alive flags gate the putchars in-body.
-        // However, we still need to ensure the original branch_cond is
-        // used (it references the post-increment counter registers which
-        // are now ptr+4).
-        // No combined — just use the original branch condition.
-    } else {
-        new_insts.push(mk_and(combined, &[shape.branch_cond, e4]));
-    }
-
     let branch_cond_final = if shape.bound_end.is_some() {
         shape.branch_cond
     } else {
+        new_insts.push(mk_and(combined, &[shape.branch_cond, e4]));
         combined
     };
 
@@ -1344,41 +1130,28 @@ fn coalesce_linear_blocks(prog: &mut Ir8Program) -> bool {
     let mut changed = false;
 
     for func_id in 0..prog.func_blocks.len() {
-        let entry_pc = prog
-            .func_entries
-            .get(func_id)
-            .copied()
-            .or_else(|| prog.func_blocks[func_id].first().map(|b| b.id));
-
+        let ep = entry_pc(prog, func_id);
         let blocks = &mut prog.func_blocks[func_id];
         if blocks.len() <= 1 {
             continue;
         }
 
         loop {
-            let pc_to_idx: HashMap<Pc, usize> =
-                blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-            let mut pred_counts = vec![0usize; blocks.len()];
-            for bb in blocks.iter() {
-                for succ_pc in bb.terminator.successors() {
-                    if let Some(&to) = pc_to_idx.get(&succ_pc) {
-                        pred_counts[to] += 1;
-                    }
-                }
-            }
+            let pc_to_idx = pc_index_map(blocks);
+            let preds = pred_counts(blocks, &pc_to_idx);
 
             let mut merged = false;
             for i in 0..blocks.len() {
                 let Terminator8::Goto(target_pc) = blocks[i].terminator else {
                     continue;
                 };
-                if Some(target_pc) == entry_pc {
+                if Some(target_pc) == ep {
                     continue;
                 }
                 let Some(&j) = pc_to_idx.get(&target_pc) else {
                     continue;
                 };
-                if i == j || pred_counts[j] != 1 {
+                if i == j || preds[j] != 1 {
                     continue;
                 }
 
@@ -1556,13 +1329,7 @@ fn local_copy_propagation_block(bb: &mut BasicBlock8) -> bool {
     let old_term = bb.terminator.clone();
     rewrite_term(&mut bb.terminator, &subst);
     changed |= bb.terminator != old_term;
-
-    let old_len = bb.insts.len();
-    bb.insts
-        .retain(|inst| !matches!(inst.kind, Inst8Kind::Copy(src) if inst.dst == Some(src)));
-    changed |= bb.insts.len() != old_len;
-
-    changed
+    changed | drop_self_copies(&mut bb.insts)
 }
 
 fn prefer_copy_dest(dst: Val8, src: Val8) -> bool {
@@ -1631,59 +1398,35 @@ fn thread_empty_gotos_func(blocks: &mut [BasicBlock8], entry_pc: Option<Pc>) -> 
     }
 
     let mut changed = false;
+    let mut upd = |pc: &mut Pc| {
+        let next = resolve_goto_target(*pc, &goto_map);
+        if *pc != next {
+            *pc = next;
+            changed = true;
+        }
+    };
     for bb in blocks.iter_mut() {
         match &mut bb.terminator {
-            Terminator8::Goto(target) => {
-                let next = resolve_goto_target(*target, &goto_map);
-                if *target != next {
-                    *target = next;
-                    changed = true;
-                }
-            }
+            Terminator8::Goto(target) => upd(target),
             Terminator8::Branch {
                 if_true, if_false, ..
             } => {
-                let t = resolve_goto_target(*if_true, &goto_map);
-                let f = resolve_goto_target(*if_false, &goto_map);
-                if *if_true != t || *if_false != f {
-                    *if_true = t;
-                    *if_false = f;
-                    changed = true;
-                }
+                upd(if_true);
+                upd(if_false);
             }
             Terminator8::Switch {
                 targets, default, ..
             } => {
-                for pc in targets.iter_mut() {
-                    let next = resolve_goto_target(*pc, &goto_map);
-                    if *pc != next {
-                        *pc = next;
-                        changed = true;
-                    }
-                }
-                let d = resolve_goto_target(*default, &goto_map);
-                if *default != d {
-                    *default = d;
-                    changed = true;
-                }
+                targets.iter_mut().for_each(&mut upd);
+                upd(default);
             }
             Terminator8::CallSetup {
                 callee_entry, cont, ..
             } => {
-                let callee = match *callee_entry {
-                    crate::ir8::CallTarget::Pc(pc) => {
-                        crate::ir8::CallTarget::Pc(resolve_goto_target(pc, &goto_map))
-                    }
-                    crate::ir8::CallTarget::Builtin(builtin) => {
-                        crate::ir8::CallTarget::Builtin(builtin)
-                    }
-                };
-                let cont_pc = resolve_goto_target(*cont, &goto_map);
-                if *callee_entry != callee || *cont != cont_pc {
-                    *callee_entry = callee;
-                    *cont = cont_pc;
-                    changed = true;
+                if let crate::ir8::CallTarget::Pc(pc) = callee_entry {
+                    upd(pc);
                 }
+                upd(cont);
             }
             Terminator8::Return { .. } | Terminator8::Exit { .. } | Terminator8::Trap(_) => {}
         }

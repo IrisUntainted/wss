@@ -20,19 +20,16 @@ enum BoolEdge {
 pub(super) fn build_reg_facts(blocks: &[BasicBlock8]) -> HashMap<Val8, RegFact> {
     let def_counts = collect_def_counts(blocks);
     let used_before_def = collect_regs_used_before_def(blocks);
-    let mut facts: HashMap<Val8, RegFact> = HashMap::new();
-    let mut copy_edges: Vec<(Val8, Val8)> = Vec::new();
-    let mut bool_edges: Vec<(Val8, BoolEdge)> = Vec::new();
+    let mut facts = HashMap::new();
+    let mut copy_edges = Vec::new();
+    let mut bool_edges = Vec::new();
 
     for bb in blocks {
         for inst in &bb.insts {
-            let Some(dst) = inst.dst else {
-                continue;
-            };
-            if def_counts.get(&dst).copied().unwrap_or(0) != 1 || used_before_def.contains(&dst) {
+            let Some(dst) = inst.dst else { continue };
+            if def_counts.get(&dst).copied() != Some(1) || used_before_def.contains(&dst) {
                 continue;
             }
-
             match inst.kind {
                 Inst8Kind::Copy(src) => {
                     if let Some(v) = src.imm_value() {
@@ -52,14 +49,9 @@ pub(super) fn build_reg_facts(blocks: &[BasicBlock8]) -> HashMap<Val8, RegFact> 
                 | Inst8Kind::BoolNot(_) => {
                     facts.insert(dst, RegFact::Bool);
                 }
-                Inst8Kind::And8(l, r) => {
-                    bool_edges.push((dst, BoolEdge::AnyBool(l, r)));
-                }
-                Inst8Kind::Or8(l, r) | Inst8Kind::Xor8(l, r) => {
+                Inst8Kind::And8(l, r) => bool_edges.push((dst, BoolEdge::AnyBool(l, r))),
+                Inst8Kind::Or8(l, r) | Inst8Kind::Xor8(l, r) | Inst8Kind::Sel(_, l, r) => {
                     bool_edges.push((dst, BoolEdge::AllBool(l, r)));
-                }
-                Inst8Kind::Sel(_, t, f) => {
-                    bool_edges.push((dst, BoolEdge::AllBool(t, f)));
                 }
                 _ => {}
             }
@@ -70,14 +62,12 @@ pub(super) fn build_reg_facts(blocks: &[BasicBlock8]) -> HashMap<Val8, RegFact> 
     while changed {
         changed = false;
         for &(dst, src) in &copy_edges {
-            if facts.contains_key(&dst) {
-                continue;
+            if !facts.contains_key(&dst)
+                && let Some(&src_fact) = facts.get(&src)
+            {
+                facts.insert(dst, src_fact);
+                changed = true;
             }
-            let Some(&src_fact) = facts.get(&src) else {
-                continue;
-            };
-            facts.insert(dst, src_fact);
-            changed = true;
         }
         for &(dst, edge) in &bool_edges {
             if facts.contains_key(&dst) {
@@ -98,22 +88,15 @@ pub(super) fn build_reg_facts(blocks: &[BasicBlock8]) -> HashMap<Val8, RegFact> 
 }
 
 pub(super) fn const_fact(facts: &HashMap<Val8, RegFact>, val: Val8) -> Option<u8> {
-    if let Some(v) = val.imm_value() {
-        return Some(v);
-    }
-    match facts.get(&val) {
+    val.imm_value().or_else(|| match facts.get(&val) {
         Some(RegFact::Const(v)) => Some(*v),
         _ => None,
-    }
+    })
 }
 
 pub(super) fn is_bool_fact(facts: &HashMap<Val8, RegFact>, val: Val8) -> bool {
-    if let Some(v) = val.imm_value() {
-        return v <= 1;
-    }
-    match facts.get(&val) {
-        Some(RegFact::Bool) => true,
-        Some(RegFact::Const(v)) => *v <= 1,
-        None => false,
-    }
+    const_fact(facts, val).map_or_else(
+        || matches!(facts.get(&val), Some(RegFact::Bool)),
+        |v| v <= 1,
+    )
 }

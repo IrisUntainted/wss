@@ -6,15 +6,10 @@ pub(super) enum BoolOp {
     Or,
 }
 
-#[derive(Clone, Copy)]
-struct DefLoc {
-    kind: Inst8Kind,
-}
-
-pub(super) fn bool_op_and_operands(kind: Inst8Kind) -> Option<(BoolOp, Vec<Val8>)> {
+fn bool_op_and_operands(kind: Inst8Kind) -> Option<(BoolOp, BoolNary8)> {
     match kind {
-        Inst8Kind::BoolAnd(op) => Some((BoolOp::And, op.as_slice().to_vec())),
-        Inst8Kind::BoolOr(op) => Some((BoolOp::Or, op.as_slice().to_vec())),
+        Inst8Kind::BoolAnd(op) => Some((BoolOp::And, op)),
+        Inst8Kind::BoolOr(op) => Some((BoolOp::Or, op)),
         _ => None,
     }
 }
@@ -24,7 +19,7 @@ pub(super) fn make_bool_kind(op: BoolOp, vals: &[Val8]) -> Option<Inst8Kind> {
         [] => None,
         [val] => Some(Inst8Kind::Copy(*val)),
         _ => {
-            let nary = crate::ir8::BoolNary8::from_vals(vals)?;
+            let nary = BoolNary8::from_vals(vals)?;
             Some(match op {
                 BoolOp::And => Inst8Kind::BoolAnd(nary),
                 BoolOp::Or => Inst8Kind::BoolOr(nary),
@@ -34,135 +29,107 @@ pub(super) fn make_bool_kind(op: BoolOp, vals: &[Val8]) -> Option<Inst8Kind> {
 }
 
 pub(super) fn combine_boolean_chains(prog: &mut Ir8Program) -> bool {
-    let mut changed = false;
-    for blocks in &mut prog.func_blocks {
-        changed |= combine_boolean_chains_func(blocks);
+    prog.func_blocks
+        .iter_mut()
+        .fold(false, |c, blocks| c | combine_boolean_chains_func(blocks))
+}
+
+struct BoolCtx<'a> {
+    op: BoolOp,
+    root_dst: Val8,
+    defs: &'a HashMap<Val8, Inst8Kind>,
+    use_counts: &'a HashMap<Val8, usize>,
+    seen: HashSet<Val8>,
+    leaves: Vec<Val8>,
+    consumed: Vec<Val8>,
+}
+
+impl BoolCtx<'_> {
+    fn collect(&mut self, val: Val8) {
+        if !self.seen.insert(val)
+            || val == self.root_dst
+            || self.use_counts.get(&val).copied().unwrap_or(0) != 1
+        {
+            self.leaves.push(val);
+            return;
+        }
+        let Some(kind) = self.defs.get(&val).copied() else {
+            self.leaves.push(val);
+            return;
+        };
+        let Some((inner_op, ops)) = bool_op_and_operands(kind) else {
+            self.leaves.push(val);
+            return;
+        };
+        if inner_op != self.op {
+            self.leaves.push(val);
+            return;
+        }
+        self.consumed.push(val);
+        for &v in ops.as_slice() {
+            self.collect(v);
+        }
     }
-    changed
 }
 
 fn combine_boolean_chains_func(blocks: &mut [BasicBlock8]) -> bool {
     if blocks.is_empty() {
         return false;
     }
-
     let def_counts = collect_def_counts(blocks);
     let use_counts = collect_use_counts(blocks);
-
-    let mut defs: HashMap<Val8, DefLoc> = HashMap::new();
-    for bb in blocks.iter() {
-        for inst in &bb.insts {
-            let Some(dst) = inst.dst else {
-                continue;
-            };
-            if def_counts.get(&dst).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            if bool_op_and_operands(inst.kind).is_some() {
-                defs.insert(dst, DefLoc { kind: inst.kind });
-            }
-        }
-    }
-
+    let defs: HashMap<Val8, Inst8Kind> = blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| {
+            let dst = inst.dst?;
+            (def_counts.get(&dst).copied() == Some(1) && bool_op_and_operands(inst.kind).is_some())
+                .then_some((dst, inst.kind))
+        })
+        .collect();
     if defs.is_empty() {
         return false;
     }
 
     let mut changed = false;
-    let mut drop_defs: HashSet<Val8> = HashSet::new();
-
+    let mut drop_defs = HashSet::new();
     for bb in blocks.iter_mut() {
         for inst in &mut bb.insts {
-            let Some(dst) = inst.dst else {
-                continue;
-            };
+            let Some(dst) = inst.dst else { continue };
             let old = inst.kind;
             let Some((op, root_ops)) = bool_op_and_operands(old) else {
                 continue;
             };
-
-            let mut leaves = Vec::new();
-            let mut consumed = Vec::new();
-            let mut seen = HashSet::new();
-            for val in root_ops.clone() {
-                collect_bool_leaves(
-                    val,
-                    op,
-                    dst,
-                    &defs,
-                    &use_counts,
-                    &mut seen,
-                    &mut leaves,
-                    &mut consumed,
-                );
+            let mut ctx = BoolCtx {
+                op,
+                root_dst: dst,
+                defs: &defs,
+                use_counts: &use_counts,
+                seen: HashSet::new(),
+                leaves: Vec::new(),
+                consumed: Vec::new(),
+            };
+            for &val in root_ops.as_slice() {
+                ctx.collect(val);
             }
-
-            let Some(new_kind) = make_bool_kind(op, &leaves) else {
+            let Some(new_kind) = make_bool_kind(op, &ctx.leaves) else {
                 continue;
             };
-            if new_kind == old {
-                continue;
+            if new_kind != old {
+                inst.kind = new_kind;
+                drop_defs.extend(ctx.consumed);
+                changed = true;
             }
-
-            inst.kind = new_kind;
-            for val in consumed {
-                drop_defs.insert(val);
-            }
-            changed = true;
         }
     }
 
     if !drop_defs.is_empty() {
         for bb in blocks.iter_mut() {
             let old_len = bb.insts.len();
-            bb.insts.retain(|inst| match inst.dst {
-                Some(dst) => !drop_defs.contains(&dst),
-                None => true,
-            });
+            bb.insts
+                .retain(|inst| inst.dst.is_none_or(|d| !drop_defs.contains(&d)));
             changed |= bb.insts.len() != old_len;
         }
     }
-
     changed
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_bool_leaves(
-    val: Val8,
-    op: BoolOp,
-    root_dst: Val8,
-    defs: &HashMap<Val8, DefLoc>,
-    use_counts: &HashMap<Val8, usize>,
-    seen: &mut HashSet<Val8>,
-    leaves: &mut Vec<Val8>,
-    consumed: &mut Vec<Val8>,
-) {
-    if !seen.insert(val) {
-        leaves.push(val);
-        return;
-    }
-
-    let Some(def_loc) = defs.get(&val).copied() else {
-        leaves.push(val);
-        return;
-    };
-
-    if val == root_dst || use_counts.get(&val).copied().unwrap_or(0) != 1 {
-        leaves.push(val);
-        return;
-    }
-
-    let Some((inner_op, ops)) = bool_op_and_operands(def_loc.kind) else {
-        leaves.push(val);
-        return;
-    };
-    if inner_op != op {
-        leaves.push(val);
-        return;
-    }
-
-    consumed.push(val);
-    for val in ops {
-        collect_bool_leaves(val, op, root_dst, defs, use_counts, seen, leaves, consumed);
-    }
 }
