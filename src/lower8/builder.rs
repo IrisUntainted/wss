@@ -89,21 +89,11 @@ impl FuncBuilder {
     }
 
     pub(super) fn alloc_word(&mut self) -> Word {
-        Word::new(
-            self.alloc_reg(),
-            self.alloc_reg(),
-            self.alloc_reg(),
-            self.alloc_reg(),
-        )
+        alloc_word_from_counter(&mut self.vreg_counter)
     }
 
     pub(super) fn alloc_value(&mut self, ty: ValType) -> ValueWords {
-        let lo = self.alloc_word();
-        match ty {
-            ValType::I32 => ValueWords::one(lo),
-            ValType::I64 => ValueWords::two(lo, self.alloc_word()),
-            other => unreachable!("unsupported value type {:?}", other),
-        }
+        alloc_value_for_type(&mut self.vreg_counter, ty)
     }
 
     pub(super) fn alloc_block(&mut self) -> Pc {
@@ -206,48 +196,34 @@ impl FuncBuilder {
         Word::new(ch, hi, hi, hi)
     }
 
-    pub(super) fn load_global_word(&mut self, global_idx: u32) -> Word {
+    pub(super) fn emit_word_lanes(&mut self, mut make_kind: impl FnMut(u8) -> Inst8Kind) -> Word {
         let dst = self.alloc_word();
         for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-            self.emit(Inst8::with_dst(
-                dst_lane,
-                Inst8Kind::GlobalGetByte {
-                    global_idx,
-                    lane: lane as u8,
-                },
-            ));
+            self.emit(Inst8::with_dst(dst_lane, make_kind(lane as u8)));
         }
         dst
     }
 
-    pub(super) fn store_global_word(&mut self, global_idx: u32, val: Word) {
-        for (lane, src_lane) in val.bytes().into_iter().enumerate() {
-            self.emit(Inst8::no_dst(Inst8Kind::GlobalSetByte {
-                global_idx,
-                lane: lane as u8,
-                val: src_lane,
-            }));
-        }
-    }
-
-    fn emit_cs_store_word(&mut self, base: u16, word: Word) {
+    pub(super) fn emit_word_sink(
+        &mut self,
+        word: Word,
+        mut make_kind: impl FnMut(u8, Val8) -> Inst8Kind,
+    ) {
         for (lane, src) in word.bytes().into_iter().enumerate() {
-            self.emit(Inst8::no_dst(Inst8Kind::CsStore {
-                offset: base + lane as u16,
-                val: src,
-            }));
+            self.emit(Inst8::no_dst(make_kind(lane as u8, src)));
         }
     }
 
-    fn emit_cs_load_word(&mut self, base: u16, word: Word) {
-        for (lane, dst) in word.bytes().into_iter().enumerate() {
-            self.emit(Inst8::with_dst(
-                dst,
-                Inst8Kind::CsLoad {
-                    offset: base + lane as u16,
-                },
-            ));
-        }
+    pub(super) fn load_global_word(&mut self, global_idx: u32) -> Word {
+        self.emit_word_lanes(|lane| Inst8Kind::GlobalGetByte { global_idx, lane })
+    }
+
+    pub(super) fn store_global_word(&mut self, global_idx: u32, val: Word) {
+        self.emit_word_sink(val, |lane, val| Inst8Kind::GlobalSetByte {
+            global_idx,
+            lane,
+            val,
+        });
     }
 
     pub(super) fn local_get(&mut self, local_index: u32) -> ValueWords {
@@ -266,81 +242,47 @@ impl FuncBuilder {
         self.block_pc_map[&ir_block]
     }
 
-    /// Number of call stack slots needed for saving the given live locals.
-    /// Each word (4 bytes) uses two 16-bit slots.
-    fn live_locals_slots(&self, live_locals: &[u32]) -> u16 {
-        live_locals
+    /// Save (`cont = Some(pc)`) or restore (`cont = None`) live locals, spill
+    /// words, and RA on the slot-indexed call stack.
+    fn emit_cs_frame(&mut self, cont: Option<Pc>, live_locals: &[u32], spill_words: &[Word]) {
+        let words: Vec<Word> = live_locals
             .iter()
-            .map(|&i| u16::from(self.local_vregs[i as usize].word_count()) * 2)
-            .sum()
+            .flat_map(|&i| {
+                let v = self.local_vregs[i as usize];
+                std::iter::once(v.lo).chain(v.hi)
+            })
+            .chain(spill_words.iter().copied())
+            .collect();
+        let frame_slots = (words.len() as u16) * 2;
+        if cont.is_none() {
+            self.emit(Inst8::no_dst(Inst8Kind::CsFree(frame_slots)));
+        }
+        for (word_idx, word) in words.into_iter().enumerate() {
+            let base = (word_idx as u16) * 4;
+            for (lane, byte) in word.bytes().into_iter().enumerate() {
+                let offset = base + lane as u16;
+                let inst = if cont.is_some() {
+                    Inst8::no_dst(Inst8Kind::CsStore { offset, val: byte })
+                } else {
+                    Inst8::with_dst(byte, Inst8Kind::CsLoad { offset })
+                };
+                self.emit(inst);
+            }
+        }
+        if let Some(val) = cont {
+            self.emit(Inst8::no_dst(Inst8Kind::CsStorePc {
+                offset: frame_slots,
+                val,
+            }));
+            self.emit(Inst8::no_dst(Inst8Kind::CsAlloc(frame_slots + 1)));
+        }
     }
 
-    /// Emit CsStore instructions to save live locals, live spill words, and
-    /// RA, then CsAlloc.
-    ///
-    /// Frame layout (slot-indexed, each slot = one 16-bit CSS property),
-    /// where N = live-locals slot count, S = spill word count:
-    ///   cs[cs_sp + 0 .. N-1]            = saved live locals (packed)
-    ///   cs[cs_sp + N .. N+2*S-1]        = saved spill words
-    ///   cs[cs_sp + N + 2*S]             = RA (Pc)
-    /// CsAlloc advances cs_sp by N + 2*S + 1 slots.
-    ///
-    /// Locals dead across this call are skipped on both save and restore;
-    /// each call site decides its own frame layout, so callers and callees
-    /// stay independent.
-    ///
-    /// RA is at the top so the callee can always pop it with CsFree(1) +
-    /// CsLoadPc(0) regardless of the caller's frame size.
     pub(super) fn emit_cs_save(&mut self, cont: Pc, live_locals: &[u32], spill_words: &[Word]) {
-        let mut local_base_bytes = 0u16;
-        for &i in live_locals {
-            let value = self.local_vregs[i as usize];
-            self.emit_cs_store_word(local_base_bytes, value.lo);
-            local_base_bytes += 4;
-            if let Some(hi) = value.hi {
-                self.emit_cs_store_word(local_base_bytes, hi);
-                local_base_bytes += 4;
-            }
-        }
-
-        let locals_slots = self.live_locals_slots(live_locals);
-        let spill_base_bytes = locals_slots * 2;
-        for (i, word) in spill_words.iter().copied().enumerate() {
-            self.emit_cs_store_word(spill_base_bytes + (i as u16) * 4, word);
-        }
-
-        let spill_slots = (spill_words.len() as u16) * 2;
-        let ra_slot = locals_slots + spill_slots;
-        self.emit(Inst8::no_dst(Inst8Kind::CsStorePc {
-            offset: ra_slot,
-            val: cont,
-        }));
-        self.emit(Inst8::no_dst(Inst8Kind::CsAlloc(ra_slot + 1)));
+        self.emit_cs_frame(Some(cont), live_locals, spill_words);
     }
 
-    /// Emit CsFree + CsLoad to restore live locals from the call stack.
-    /// Called in the caller's cont block after the callee has already
-    /// popped the RA slot via its Return sequence.
     pub(super) fn emit_cs_restore(&mut self, live_locals: &[u32], spill_words: &[Word]) {
-        let locals_slots = self.live_locals_slots(live_locals);
-        let spill_slots = (spill_words.len() as u16) * 2;
-        let frame_slots = locals_slots + spill_slots;
-        self.emit(Inst8::no_dst(Inst8Kind::CsFree(frame_slots)));
-
-        let mut local_base_bytes = 0u16;
-        for &i in live_locals {
-            let value = self.local_vregs[i as usize];
-            self.emit_cs_load_word(local_base_bytes, value.lo);
-            local_base_bytes += 4;
-            if let Some(hi) = value.hi {
-                self.emit_cs_load_word(local_base_bytes, hi);
-                local_base_bytes += 4;
-            }
-        }
-
-        let spill_base_bytes = locals_slots * 2;
-        for (i, word) in spill_words.iter().copied().enumerate() {
-            self.emit_cs_load_word(spill_base_bytes + (i as u16) * 4, word);
-        }
+        self.emit_cs_frame(None, live_locals, spill_words);
     }
 }

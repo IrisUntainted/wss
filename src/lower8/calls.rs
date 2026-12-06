@@ -17,68 +17,31 @@ pub(super) struct CallIndirectInst<'a> {
     pub(super) result_ref: IrNode,
 }
 
-struct IndirectDispatchRequest<'a> {
-    type_index: u32,
-    table_index: u32,
-    arg_count: usize,
-    index_word: Word,
-    trap_pc: Pc,
-    dispatch_pc: Pc,
-    op_name: &'a str,
-}
-
-#[derive(Clone, Copy)]
-enum IndirectLoweringMode {
-    Call,
-    TailCall,
-}
-
-struct IndirectEmitContext<'a> {
-    allocs: &'a [FuncAlloc],
-    op_name: &'a str,
-    mode: IndirectLoweringMode,
-    live_locals: &'a [u32],
-    spill_words: &'a [Word],
-    join_pc: Option<Pc>,
-}
-
 pub(super) fn flatten_local_prefix(
     values: &[ValueWords],
     word_count: usize,
 ) -> anyhow::Result<Vec<Word>> {
-    if word_count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for value in values {
-        out.push(value.lo);
-        if out.len() == word_count {
-            return Ok(out);
-        }
-        if let Some(hi) = value.hi {
-            out.push(hi);
-            if out.len() == word_count {
-                return Ok(out);
-            }
-        }
-    }
-    anyhow::bail!(
+    let out: Vec<Word> = values
+        .iter()
+        .flat_map(|v| std::iter::once(v.lo).chain(v.hi))
+        .take(word_count)
+        .collect();
+    anyhow::ensure!(
+        out.len() == word_count,
         "callee local prefix has {} machine word(s), expected {}",
         out.len(),
         word_count
     );
+    Ok(out)
 }
 
 pub(super) fn flatten_arg_values(b: &FuncBuilder, args: &[IrNode]) -> Vec<Word> {
-    let mut out = Vec::new();
-    for arg in args {
-        let value = b.get_value(*arg);
-        out.push(value.lo);
-        if let Some(hi) = value.hi {
-            out.push(hi);
-        }
-    }
-    out
+    args.iter()
+        .flat_map(|&a| {
+            let v = b.get_value(a);
+            std::iter::once(v.lo).chain(v.hi)
+        })
+        .collect()
 }
 
 pub(super) fn build_callee_setup(
@@ -89,88 +52,103 @@ pub(super) fn build_callee_setup(
 ) -> anyhow::Result<(Pc, Vec<Word>)> {
     let callee_alloc = allocs
         .get(callee_id as usize)
-        .with_context(|| format!("{} references missing function {}", op_name, callee_id))?;
+        .with_context(|| format!("{op_name} references missing function {callee_id}"))?;
     let callee_arg_vregs = flatten_local_prefix(&callee_alloc.local_vregs, arg_count)?;
-    let callee_entry = Pc::new(callee_id as u16 * PC_STRIDE);
-    Ok((callee_entry, callee_arg_vregs))
+    Ok((Pc::new(callee_id as u16 * PC_STRIDE), callee_arg_vregs))
 }
 
-fn finish_indirect_case(
+pub(super) fn emit_call_with_cs(
     b: &mut FuncBuilder,
-    emit_ctx: &IndirectEmitContext<'_>,
-) -> anyhow::Result<()> {
-    match emit_ctx.mode {
-        IndirectLoweringMode::Call => {
-            let join_pc = emit_ctx.join_pc.with_context(|| {
-                format!(
-                    "{} internal error: missing join block for indirect call",
-                    emit_ctx.op_name
-                )
-            })?;
-            b.finish(Terminator8::Goto(join_pc));
-        }
-        IndirectLoweringMode::TailCall => emit_non_main_return_sequence(b, None),
+    callee_entry: Pc,
+    args: Vec<Word>,
+    callee_arg_vregs: Vec<Word>,
+    live_locals: &[u32],
+    spill_words: &[Word],
+) {
+    let cont = b.alloc_block();
+    b.emit_cs_save(cont, live_locals, spill_words);
+    b.finish(Terminator8::CallSetup {
+        callee_entry: CallTarget::Pc(callee_entry),
+        cont,
+        args,
+        callee_arg_vregs,
+    });
+    b.switch_to(cont);
+    b.emit_cs_restore(live_locals, spill_words);
+}
+
+pub(super) struct IndirectSpec<'a> {
+    pub(super) type_index: u32,
+    pub(super) table_index: u32,
+    pub(super) index: IrNode,
+    pub(super) args: &'a [IrNode],
+}
+
+pub(super) fn finish_call_result(
+    b: &mut FuncBuilder,
+    sig: Option<&crate::module::FuncType>,
+    iref: IrNode,
+) {
+    if let Some(result_ty) = sig.and_then(|s| s.results().first()).copied() {
+        let dst = b.alloc_value(result_ty);
+        b.copy_ret_to_value(dst);
+        b.set_value(iref, dst);
     }
-    Ok(())
+}
+
+fn finish_indirect_case(b: &mut FuncBuilder, join_pc: Option<Pc>) {
+    if let Some(join_pc) = join_pc {
+        b.finish(Terminator8::Goto(join_pc));
+    } else {
+        emit_non_main_return_sequence(b, None);
+    }
 }
 
 fn emit_indirect_target_case(
     b: &mut FuncBuilder,
     kind: IndirectTargetKind,
     arg_words: &[Word],
-    emit_ctx: &IndirectEmitContext<'_>,
+    allocs: &[FuncAlloc],
+    op_name: &str,
+    call_ctx: Option<(&[u32], &[Word], Pc)>,
 ) -> anyhow::Result<()> {
+    let join_pc = call_ctx.map(|(_, _, pc)| pc);
     match kind {
         IndirectTargetKind::Direct(callee_id) => {
-            let (callee_entry, callee_arg_vregs) = build_callee_setup(
-                emit_ctx.allocs,
-                callee_id,
-                arg_words.len(),
-                emit_ctx.op_name,
-            )?;
-            match emit_ctx.mode {
-                IndirectLoweringMode::Call => {
-                    let join_pc = emit_ctx.join_pc.with_context(|| {
-                        format!(
-                            "{} internal error: missing join block for indirect call",
-                            emit_ctx.op_name
-                        )
-                    })?;
-                    let cont = b.alloc_block();
-                    b.emit_cs_save(cont, emit_ctx.live_locals, emit_ctx.spill_words);
-                    b.finish(Terminator8::CallSetup {
-                        callee_entry: CallTarget::Pc(callee_entry),
-                        cont,
-                        args: arg_words.to_vec(),
-                        callee_arg_vregs,
-                    });
-                    b.switch_to(cont);
-                    b.emit_cs_restore(emit_ctx.live_locals, emit_ctx.spill_words);
-                    b.finish(Terminator8::Goto(join_pc));
-                }
-                IndirectLoweringMode::TailCall => {
-                    b.finish(Terminator8::CallSetup {
-                        callee_entry: CallTarget::Pc(callee_entry),
-                        cont: callee_entry,
-                        args: arg_words.to_vec(),
-                        callee_arg_vregs,
-                    });
-                }
+            let (callee_entry, callee_arg_vregs) =
+                build_callee_setup(allocs, callee_id, arg_words.len(), op_name)?;
+            if let Some((live_locals, spill_words, join_pc)) = call_ctx {
+                emit_call_with_cs(
+                    b,
+                    callee_entry,
+                    arg_words.to_vec(),
+                    callee_arg_vregs,
+                    live_locals,
+                    spill_words,
+                );
+                b.finish(Terminator8::Goto(join_pc));
+            } else {
+                b.finish(Terminator8::CallSetup {
+                    callee_entry: CallTarget::Pc(callee_entry),
+                    cont: callee_entry,
+                    args: arg_words.to_vec(),
+                    callee_arg_vregs,
+                });
             }
         }
         IndirectTargetKind::Host(HostFn::Putchar) => {
             let arg = arg_words
                 .first()
-                .with_context(|| format!("{} putchar call missing argument", emit_ctx.op_name))?;
+                .with_context(|| format!("{op_name} putchar call missing argument"))?;
             // TODO(i64): putchar/getchar bridge currently reads/writes only the low byte lane.
             b.emit(Inst8::no_dst(Inst8Kind::Putchar(arg.b0)));
             b.set_ret_from_byte(arg.b0);
-            finish_indirect_case(b, emit_ctx)?;
+            finish_indirect_case(b, join_pc);
         }
         IndirectTargetKind::Host(getchar @ (HostFn::Getchar | HostFn::TryGetchar)) => {
             let word = b.emit_getchar(getchar == HostFn::Getchar);
             b.set_ret_from_word(word);
-            finish_indirect_case(b, emit_ctx)?;
+            finish_indirect_case(b, join_pc);
         }
         IndirectTargetKind::Host(HostFn::Rand) => {
             let bytes: [Val8; 4] = std::array::from_fn(|lane| {
@@ -186,7 +164,7 @@ fn emit_indirect_target_case(
                 b.emit(Inst8::with_dst(dst_lane, Inst8Kind::Copy(src)));
             }
             b.set_ret_from_word(dst);
-            finish_indirect_case(b, emit_ctx)?;
+            finish_indirect_case(b, join_pc);
         }
     }
     Ok(())
@@ -224,94 +202,70 @@ pub(super) fn lower_call_indirect_inst(
     ctx: &Lower8Context<'_>,
     inst: CallIndirectInst<'_>,
 ) -> anyhow::Result<()> {
-    let arg_words = flatten_arg_values(b, inst.args);
-    let index_word = b.get_word(inst.index);
-    let spill_words = analysis::collect_spill_words(inst.live_after, &b.inst_map, &b.local_vregs);
-
-    let trap_pc = b.alloc_block();
-    let dispatch_pc = b.alloc_block();
-    let join_pc = b.alloc_block();
-    let emit_ctx = IndirectEmitContext {
-        allocs: ctx.allocs,
-        op_name: "call_indirect",
-        mode: IndirectLoweringMode::Call,
-        live_locals: inst.live_locals_after,
-        spill_words: &spill_words,
-        join_pc: Some(join_pc),
-    };
-    let case_blocks = build_indirect_dispatch(
+    lower_indirect_common(
         b,
         ctx.module,
-        IndirectDispatchRequest {
+        ctx.allocs,
+        IndirectSpec {
             type_index: inst.type_index,
             table_index: inst.table_index,
-            arg_count: arg_words.len(),
-            index_word,
-            trap_pc,
-            dispatch_pc,
-            op_name: "call_indirect",
+            index: inst.index,
+            args: inst.args,
         },
-    )?;
-
-    for (case_pc, kind) in case_blocks {
-        b.switch_to(case_pc);
-        emit_indirect_target_case(b, kind, &arg_words, &emit_ctx)?;
-    }
-
-    b.switch_to(join_pc);
-    if let Some(result_ty) = ctx
-        .module
-        .type_at(inst.type_index)
-        .and_then(|sig| sig.results().first())
-        .copied()
-    {
-        let dst = b.alloc_value(result_ty);
-        b.copy_ret_to_value(dst);
-        b.set_value(inst.result_ref, dst);
-    }
-
-    Ok(())
+        "call_indirect",
+        Some((inst.live_after, inst.live_locals_after, inst.result_ref)),
+    )
 }
 
 pub(super) fn lower_tail_call_indirect(
     b: &mut FuncBuilder,
     module: &IrModule,
-    type_index: u32,
-    table_index: u32,
-    index: IrNode,
-    args: &[IrNode],
+    spec: IndirectSpec<'_>,
     allocs: &[FuncAlloc],
 ) -> anyhow::Result<()> {
-    let arg_words = flatten_arg_values(b, args);
-    let index_word = b.get_word(index);
-    let emit_ctx = IndirectEmitContext {
-        allocs,
-        op_name: "tail_call_indirect",
-        mode: IndirectLoweringMode::TailCall,
-        live_locals: &[],
-        spill_words: &[],
-        join_pc: None,
-    };
+    lower_indirect_common(b, module, allocs, spec, "tail_call_indirect", None)
+}
+
+fn lower_indirect_common(
+    b: &mut FuncBuilder,
+    module: &IrModule,
+    allocs: &[FuncAlloc],
+    spec: IndirectSpec<'_>,
+    op_name: &str,
+    call_site: Option<(&[IrNode], &[u32], IrNode)>,
+) -> anyhow::Result<()> {
+    let arg_words = flatten_arg_values(b, spec.args);
+    let index_word = b.get_word(spec.index);
+    let spill_words = call_site
+        .map(|(live_after, _, _)| {
+            analysis::collect_spill_words(live_after, &b.inst_map, &b.local_vregs)
+        })
+        .unwrap_or_default();
 
     let trap_pc = b.alloc_block();
     let dispatch_pc = b.alloc_block();
+    let join_pc = call_site.map(|_| b.alloc_block());
     let case_blocks = build_indirect_dispatch(
         b,
         module,
-        IndirectDispatchRequest {
-            type_index,
-            table_index,
-            arg_count: arg_words.len(),
-            index_word,
-            trap_pc,
-            dispatch_pc,
-            op_name: "tail_call_indirect",
-        },
+        &spec,
+        arg_words.len(),
+        index_word,
+        (trap_pc, dispatch_pc),
+        op_name,
     )?;
 
+    let call_ctx = call_site
+        .zip(join_pc)
+        .map(|((_, locals, _), j)| (locals, spill_words.as_slice(), j));
     for (case_pc, kind) in case_blocks {
         b.switch_to(case_pc);
-        emit_indirect_target_case(b, kind, &arg_words, &emit_ctx)?;
+        emit_indirect_target_case(b, kind, &arg_words, allocs, op_name, call_ctx)?;
+    }
+
+    if let (Some(j), Some((_, _, result_ref))) = (join_pc, call_site) {
+        b.switch_to(j);
+        finish_call_result(b, module.type_at(spec.type_index), result_ref);
     }
 
     Ok(())
@@ -320,27 +274,28 @@ pub(super) fn lower_tail_call_indirect(
 fn build_indirect_dispatch(
     b: &mut FuncBuilder,
     module: &IrModule,
-    req: IndirectDispatchRequest<'_>,
+    spec: &IndirectSpec<'_>,
+    arg_count: usize,
+    index_word: Word,
+    (trap_pc, dispatch_pc): (Pc, Pc),
+    op_name: &str,
 ) -> anyhow::Result<Vec<(Pc, IndirectTargetKind)>> {
-    let table = module.table_at(req.table_index).with_context(|| {
-        format!(
-            "{} references table {} which does not exist",
-            req.op_name, req.table_index
-        )
+    let IndirectSpec {
+        type_index,
+        table_index,
+        ..
+    } = *spec;
+    let table = module.table_at(table_index).with_context(|| {
+        format!("{op_name} references table {table_index} which does not exist")
     })?;
     anyhow::ensure!(
         table.entries().len() <= 256,
-        "{} table {} has {} entries; max supported is 256",
-        req.op_name,
-        req.table_index,
+        "{op_name} table {table_index} has {} entries; max supported is 256",
         table.entries().len()
     );
-    let expected_sig = module.type_at(req.type_index).with_context(|| {
-        format!(
-            "{} references type {} which does not exist",
-            req.op_name, req.type_index
-        )
-    })?;
+    let expected_sig = module
+        .type_at(type_index)
+        .with_context(|| format!("{op_name} references type {type_index} which does not exist"))?;
     let expected_word_count: usize = expected_sig
         .params()
         .iter()
@@ -350,53 +305,34 @@ fn build_indirect_dispatch(
         })
         .sum();
     anyhow::ensure!(
-        expected_word_count == req.arg_count,
-        "{} type {} expects {} arg word(s), got {}",
-        req.op_name,
-        req.type_index,
-        expected_word_count,
-        req.arg_count
+        expected_word_count == arg_count,
+        "{op_name} type {type_index} expects {expected_word_count} arg word(s), got {arg_count}",
     );
 
     // TODO(i64): indirect dispatch currently consumes only the low byte of the index word.
     // Switch indexes only use one byte; trap if high bytes are non-zero.
-    let zero = Val8::imm(0);
-    let b1_nonzero = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        b1_nonzero,
-        Inst8Kind::Ne(req.index_word.b1, zero),
-    ));
-    let b2_nonzero = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        b2_nonzero,
-        Inst8Kind::Ne(req.index_word.b2, zero),
-    ));
-    let b3_nonzero = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        b3_nonzero,
-        Inst8Kind::Ne(req.index_word.b3, zero),
-    ));
-    let any_hi_nonzero =
-        emit_bool_chain(b, &[b1_nonzero, b2_nonzero, b3_nonzero], Inst8Kind::BoolOr);
+    let hi_nonzero = [index_word.b1, index_word.b2, index_word.b3].map(|byte| {
+        let r = b.alloc_reg();
+        b.emit(Inst8::with_dst(r, Inst8Kind::Ne(byte, Val8::imm(0))));
+        r
+    });
+    let any_hi_nonzero = emit_bool_chain(b, &hi_nonzero, Inst8Kind::BoolOr);
     b.finish(Terminator8::Branch {
         cond: any_hi_nonzero,
-        if_true: req.trap_pc,
-        if_false: req.dispatch_pc,
+        if_true: trap_pc,
+        if_false: dispatch_pc,
     });
 
-    b.switch_to(req.trap_pc);
+    b.switch_to(trap_pc);
     b.finish(Terminator8::Trap(TrapCode::Unreachable));
 
-    b.switch_to(req.dispatch_pc);
+    b.switch_to(dispatch_pc);
     let mut switch_targets = Vec::with_capacity(table.entries().len());
     let mut case_blocks = Vec::new();
     for entry in table.entries() {
-        let Some(func_index) = *entry else {
-            switch_targets.push(req.trap_pc);
-            continue;
-        };
-        let Some(kind) = resolve_indirect_target(module, func_index, req.type_index) else {
-            switch_targets.push(req.trap_pc);
+        let Some(kind) = entry.and_then(|fid| resolve_indirect_target(module, fid, type_index))
+        else {
+            switch_targets.push(trap_pc);
             continue;
         };
         let case_pc = b.alloc_block();
@@ -404,9 +340,9 @@ fn build_indirect_dispatch(
         case_blocks.push((case_pc, kind));
     }
     b.finish(Terminator8::Switch {
-        index: req.index_word.b0,
+        index: index_word.b0,
         targets: switch_targets,
-        default: req.trap_pc,
+        default: trap_pc,
     });
 
     Ok(case_blocks)
@@ -426,8 +362,7 @@ fn resolve_indirect_target(
     if let Some(host_fn) = module.host_fn(func_index) {
         return Some(IndirectTargetKind::Host(host_fn));
     }
-    if module.body_at(func_index).is_some() {
-        return Some(IndirectTargetKind::Direct(func_index));
-    }
-    None
+    module
+        .body_at(func_index)
+        .map(|_| IndirectTargetKind::Direct(func_index))
 }

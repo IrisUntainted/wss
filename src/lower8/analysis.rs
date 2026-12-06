@@ -44,9 +44,8 @@ pub(super) fn inst_uses(inst: &Inst) -> Vec<IrNode> {
         } => vec![*cond, *if_true, *if_false],
         Inst::Call { args, .. } => args.clone(),
         Inst::CallIndirect { index, args, .. } => {
-            let mut out = Vec::with_capacity(args.len() + 1);
-            out.push(*index);
-            out.extend(args.iter().copied());
+            let mut out = vec![*index];
+            out.extend_from_slice(args);
             out
         }
     }
@@ -55,13 +54,11 @@ pub(super) fn inst_uses(inst: &Inst) -> Vec<IrNode> {
 pub(super) fn term_uses(term: &Terminator) -> Vec<IrNode> {
     match term {
         Terminator::Goto(_) | Terminator::Unreachable | Terminator::UncaughtExit => Vec::new(),
-        Terminator::Branch { cond, .. } => vec![*cond],
-        Terminator::Switch { index, .. } => vec![*index],
+        Terminator::Branch { cond, .. } | Terminator::Switch { index: cond, .. } => vec![*cond],
         Terminator::TailCall { args, .. } => args.clone(),
         Terminator::TailCallIndirect { index, args, .. } => {
-            let mut out = Vec::with_capacity(args.len() + 1);
-            out.push(*index);
-            out.extend(args.iter().copied());
+            let mut out = vec![*index];
+            out.extend_from_slice(args);
             out
         }
         Terminator::Return(value_ref) => value_ref.iter().copied().collect(),
@@ -76,55 +73,42 @@ pub(super) fn collect_spill_words(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for iref in live_after {
-        if let Some(value) = inst_map.get(iref).copied() {
-            if local_vregs.iter().any(|l| l == &value) {
-                continue;
-            }
-            if seen.insert(value.lo) {
-                out.push(value.lo);
-            }
-            if let Some(hi) = value.hi
-                && seen.insert(hi)
-            {
-                out.push(hi);
+        let Some(value) = inst_map.get(iref).copied() else {
+            continue;
+        };
+        if local_vregs.contains(&value) {
+            continue;
+        }
+        for w in std::iter::once(value.lo).chain(value.hi) {
+            if seen.insert(w) {
+                out.push(w);
             }
         }
     }
     out
 }
 
-pub(super) fn compute_local_live_after_by_block(
+fn backward_liveness<T: Copy + Eq + std::hash::Hash + Ord>(
     body: &crate::module::IrFuncBody,
-) -> Vec<Vec<Vec<u32>>> {
-    let mut block_idx_by_id = HashMap::new();
-    for (i, blk) in body.blocks().iter().enumerate() {
-        block_idx_by_id.insert(blk.id, i);
-    }
+    init_block: impl Fn(usize, &BasicBlock) -> (HashSet<T>, HashSet<T>),
+    init_live: impl Fn(&BasicBlock, &mut HashSet<T>),
+    step_inst: impl Fn(usize, usize, &Inst, &mut HashSet<T>),
+) -> Vec<Vec<Vec<T>>> {
+    let blocks = body.blocks();
+    let block_idx_by_id: HashMap<_, _> =
+        blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let (block_uses, block_kills): (Vec<_>, Vec<_>) = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, blk)| init_block(i, blk))
+        .unzip();
 
-    let mut block_uses: Vec<HashSet<u32>> = vec![HashSet::new(); body.blocks().len()];
-    let mut block_kills: Vec<HashSet<u32>> = vec![HashSet::new(); body.blocks().len()];
-    for (block_idx, ir_block) in body.blocks().iter().enumerate() {
-        let mut killed: HashSet<u32> = HashSet::new();
-        for inst in &ir_block.insts {
-            match inst {
-                Inst::LocalGet(l) if !killed.contains(l) => {
-                    block_uses[block_idx].insert(*l);
-                }
-                Inst::LocalSet(l, _) | Inst::LocalTee(l, _) => {
-                    killed.insert(*l);
-                }
-                _ => {}
-            }
-        }
-        block_kills[block_idx] = killed;
-    }
-
-    let mut live_in: Vec<HashSet<u32>> = vec![HashSet::new(); body.blocks().len()];
-    let mut live_out: Vec<HashSet<u32>> = vec![HashSet::new(); body.blocks().len()];
+    let mut live_in: Vec<HashSet<T>> = vec![HashSet::new(); blocks.len()];
+    let mut live_out: Vec<HashSet<T>> = vec![HashSet::new(); blocks.len()];
     loop {
         let mut changed = false;
-        for (block_idx, ir_block) in body.blocks().iter().enumerate().rev() {
-            let mut out_new: HashSet<u32> = HashSet::new();
+        for (block_idx, ir_block) in blocks.iter().enumerate().rev() {
+            let mut out_new: HashSet<T> = HashSet::new();
             for succ in ir_block.successors() {
                 if let Some(&succ_idx) = block_idx_by_id.get(&succ) {
                     out_new.extend(live_in[succ_idx].iter().copied());
@@ -134,7 +118,7 @@ pub(super) fn compute_local_live_after_by_block(
             in_new.extend(
                 out_new
                     .iter()
-                    .filter(|l| !block_kills[block_idx].contains(l))
+                    .filter(|item| !block_kills[block_idx].contains(item))
                     .copied(),
             );
             if out_new != live_out[block_idx] {
@@ -151,112 +135,80 @@ pub(super) fn compute_local_live_after_by_block(
         }
     }
 
-    let mut live_after_by_block = vec![Vec::new(); body.blocks().len()];
-    for (block_idx, ir_block) in body.blocks().iter().enumerate() {
-        let mut live = live_out[block_idx].clone();
-        let mut per_inst = vec![Vec::new(); ir_block.insts.len()];
-        for i in (0..ir_block.insts.len()).rev() {
-            let mut here: Vec<u32> = live.iter().copied().collect();
-            here.sort_unstable();
-            per_inst[i] = here;
-            match &ir_block.insts[i] {
-                Inst::LocalGet(l) => {
-                    live.insert(*l);
-                }
-                Inst::LocalSet(l, _) | Inst::LocalTee(l, _) => {
-                    live.remove(l);
-                }
-                _ => {}
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(block_idx, ir_block)| {
+            let mut live = live_out[block_idx].clone();
+            init_live(ir_block, &mut live);
+            let mut per_inst = vec![Vec::new(); ir_block.insts.len()];
+            for i in (0..ir_block.insts.len()).rev() {
+                let mut here: Vec<T> = live.iter().copied().collect();
+                here.sort_unstable();
+                per_inst[i] = here;
+                step_inst(block_idx, i, &ir_block.insts[i], &mut live);
             }
-        }
-        live_after_by_block[block_idx] = per_inst;
-    }
+            per_inst
+        })
+        .collect()
+}
 
-    live_after_by_block
+pub(super) fn compute_local_live_after_by_block(
+    body: &crate::module::IrFuncBody,
+) -> Vec<Vec<Vec<u32>>> {
+    backward_liveness(
+        body,
+        |_, ir_block| {
+            let (mut uses, mut killed) = (HashSet::new(), HashSet::new());
+            for inst in &ir_block.insts {
+                match inst {
+                    Inst::LocalGet(l) if !killed.contains(l) => {
+                        uses.insert(*l);
+                    }
+                    Inst::LocalSet(l, _) | Inst::LocalTee(l, _) => {
+                        killed.insert(*l);
+                    }
+                    _ => {}
+                }
+            }
+            (uses, killed)
+        },
+        |_, _| {},
+        |_, _, inst, live| match inst {
+            Inst::LocalGet(l) => {
+                live.insert(*l);
+            }
+            Inst::LocalSet(l, _) | Inst::LocalTee(l, _) => {
+                live.remove(l);
+            }
+            _ => {}
+        },
+    )
 }
 
 pub(super) fn compute_live_after_by_block(
     body: &crate::module::IrFuncBody,
 ) -> Vec<Vec<Vec<IrNode>>> {
-    let mut block_idx_by_id = HashMap::new();
-    for (i, blk) in body.blocks().iter().enumerate() {
-        block_idx_by_id.insert(blk.id, i);
-    }
-
-    let mut block_defs = vec![HashSet::new(); body.blocks().len()];
-    let mut block_uses = vec![HashSet::new(); body.blocks().len()];
-    for (block_idx, ir_block) in body.blocks().iter().enumerate() {
-        let ref_base = BasicBlock::ref_base(body.blocks(), block_idx);
-        let mut seen_defs = HashSet::new();
-        for (i, inst) in ir_block.insts.iter().enumerate() {
-            for u in inst_uses(inst) {
-                if !seen_defs.contains(&u) {
-                    block_uses[block_idx].insert(u);
-                }
+    backward_liveness(
+        body,
+        |block_idx, ir_block| {
+            let ref_base = BasicBlock::ref_base(body.blocks(), block_idx);
+            let (mut uses, mut defs) = (HashSet::new(), HashSet::new());
+            for (i, inst) in ir_block.insts.iter().enumerate() {
+                uses.extend(inst_uses(inst).into_iter().filter(|u| !defs.contains(u)));
+                defs.insert(ref_base + i);
             }
-            let def = ref_base + i;
-            seen_defs.insert(def);
-            block_defs[block_idx].insert(def);
-        }
-        for u in term_uses(&ir_block.terminator) {
-            if !seen_defs.contains(&u) {
-                block_uses[block_idx].insert(u);
-            }
-        }
-    }
-
-    let mut live_in = vec![HashSet::new(); body.blocks().len()];
-    let mut live_out = vec![HashSet::new(); body.blocks().len()];
-    loop {
-        let mut changed = false;
-        for (block_idx, ir_block) in body.blocks().iter().enumerate().rev() {
-            let mut out_new = HashSet::new();
-            for succ in ir_block.successors() {
-                if let Some(&succ_idx) = block_idx_by_id.get(&succ) {
-                    out_new.extend(live_in[succ_idx].iter().copied());
-                }
-            }
-            let mut in_new = block_uses[block_idx].clone();
-            in_new.extend(
-                out_new
-                    .iter()
-                    .filter(|r| !block_defs[block_idx].contains(r))
-                    .copied(),
+            uses.extend(
+                term_uses(&ir_block.terminator)
+                    .into_iter()
+                    .filter(|u| !defs.contains(u)),
             );
-            if out_new != live_out[block_idx] {
-                live_out[block_idx] = out_new;
-                changed = true;
-            }
-            if in_new != live_in[block_idx] {
-                live_in[block_idx] = in_new;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut live_after_by_block = vec![Vec::new(); body.blocks().len()];
-    for (block_idx, ir_block) in body.blocks().iter().enumerate() {
-        let ref_base = BasicBlock::ref_base(body.blocks(), block_idx);
-        let mut live = live_out[block_idx].clone();
-        for u in term_uses(&ir_block.terminator) {
-            live.insert(u);
-        }
-        let mut live_after = vec![Vec::new(); ir_block.insts.len()];
-        for i in (0..ir_block.insts.len()).rev() {
-            let mut here = live.iter().copied().collect::<Vec<_>>();
-            here.sort_unstable();
-            live_after[i] = here;
-            let def = ref_base + i;
-            live.remove(&def);
-            for u in inst_uses(&ir_block.insts[i]) {
-                live.insert(u);
-            }
-        }
-        live_after_by_block[block_idx] = live_after;
-    }
-
-    live_after_by_block
+            (uses, defs)
+        },
+        |ir_block, live| live.extend(term_uses(&ir_block.terminator)),
+        |block_idx, i, inst, live| {
+            live.remove(&(BasicBlock::ref_base(body.blocks(), block_idx) + i));
+            live.extend(inst_uses(inst));
+        },
+    )
 }

@@ -63,62 +63,36 @@ pub(super) fn lower_inst(
         return Ok(());
     }
     match inst {
-        Inst::Drop => Ok(()),
+        Inst::Drop => {}
         Inst::ExcSet { tag_index } => {
-            let tag_word = Word::from_u32_imm(*tag_index);
-            for (lane, src) in tag_word.bytes().into_iter().enumerate() {
-                b.emit(Inst8::no_dst(Inst8Kind::ExcTagSet {
-                    lane: lane as u8,
-                    val: src,
-                }));
-            }
+            b.emit_word_sink(Word::from_u32_imm(*tag_index), |lane, val| {
+                Inst8Kind::ExcTagSet { lane, val }
+            });
             b.emit(Inst8::no_dst(Inst8Kind::ExcFlagSet { val: Val8::imm(1) }));
-            Ok(())
         }
         Inst::ExcClear => {
             b.emit(Inst8::no_dst(Inst8Kind::ExcFlagSet { val: Val8::imm(0) }));
-            Ok(())
         }
         Inst::ExcFlagGet => {
             let flag = b.alloc_reg();
             b.emit(Inst8::with_dst(flag, Inst8Kind::ExcFlagGet));
             b.set_word(iref, Word::narrow(flag));
-            Ok(())
         }
         Inst::ExcTagGet => {
-            let dst = b.alloc_word();
-            for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-                b.emit(Inst8::with_dst(
-                    dst_lane,
-                    Inst8Kind::ExcTagGet { lane: lane as u8 },
-                ));
-            }
+            let dst = b.emit_word_lanes(|lane| Inst8Kind::ExcTagGet { lane });
             b.set_word(iref, dst);
-            Ok(())
         }
         Inst::ExcPayloadSet(val_ref) => {
             let word = b.get_word(*val_ref);
-            for (lane, src) in word.bytes().into_iter().enumerate() {
-                b.emit(Inst8::no_dst(Inst8Kind::ExcPayloadSet {
-                    lane: lane as u8,
-                    val: src,
-                }));
-            }
-            Ok(())
+            b.emit_word_sink(word, |lane, val| Inst8Kind::ExcPayloadSet { lane, val });
         }
         Inst::ExcPayloadGet => {
-            let dst = b.alloc_word();
-            for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-                b.emit(Inst8::with_dst(
-                    dst_lane,
-                    Inst8Kind::ExcPayloadGet { lane: lane as u8 },
-                ));
-            }
+            let dst = b.emit_word_lanes(|lane| Inst8Kind::ExcPayloadGet { lane });
             b.set_word(iref, dst);
-            Ok(())
         }
         _ => anyhow::bail!("ice: unhandled lowering op {inst:?}"),
-    }
+    };
+    Ok(())
 }
 
 fn lower_locals_globals_inst(
@@ -257,23 +231,23 @@ fn lower_numeric_inst(
                 let rhs_word = b.get_word(*rhs);
                 let dst = match *op {
                     BinOp::DivU | BinOp::RemU | BinOp::DivS | BinOp::RemS => {
-                        let lowered_const = rhs_word.imm_prefix(3).and_then(|denom| match *op {
-                            BinOp::DivU => lower_divrem_const_u32(b, false, lhs_word, denom),
-                            BinOp::RemU => lower_divrem_const_u32(b, true, lhs_word, denom),
-                            BinOp::DivS => lower_divrem_const_s32(b, false, lhs_word, denom),
-                            _ => lower_divrem_const_s32(b, true, lhs_word, denom),
-                        });
-                        if let Some(v) = lowered_const {
+                        let (signed, is_rem) = match *op {
+                            BinOp::DivU => (false, false),
+                            BinOp::RemU => (false, true),
+                            BinOp::DivS => (true, false),
+                            _ => (true, true),
+                        };
+                        if let Some(v) = rhs_word
+                            .imm_prefix(3)
+                            .and_then(|d| lower_divrem_const(b, signed, is_rem, lhs_word, d))
+                        {
                             v
                         } else if ctx.js_coprocessor {
-                            let builtin = if *op == BinOp::DivU {
-                                BuiltinId::DivU32
-                            } else if *op == BinOp::RemU {
-                                BuiltinId::RemU32
-                            } else if *op == BinOp::DivS {
-                                BuiltinId::DivS32
-                            } else {
-                                BuiltinId::RemS32
+                            let builtin = match *op {
+                                BinOp::DivU => BuiltinId::DivU32,
+                                BinOp::RemU => BuiltinId::RemU32,
+                                BinOp::DivS => BuiltinId::DivS32,
+                                _ => BuiltinId::RemS32,
                             };
                             lower_builtin_call(b, builtin, vec![lhs_word, rhs_word])
                         } else {
@@ -353,6 +327,26 @@ fn lower_numeric_inst(
     Ok(true)
 }
 
+fn load_mem_bytes(b: &mut FuncBuilder, base: u16, addr: Addr, n: usize) -> Vec<Val8> {
+    let regs: Vec<Val8> = (0..n).map(|_| b.alloc_reg()).collect();
+    for (i, &dst) in regs.iter().enumerate() {
+        b.emit(Inst8::with_dst(
+            dst,
+            Inst8Kind::LoadMem {
+                base: base + (i as u16 & !1),
+                addr,
+                lane: (i & 1) as u8,
+            },
+        ));
+    }
+    regs
+}
+
+fn load_mem_word(b: &mut FuncBuilder, base: u16, addr: Addr) -> Word {
+    let r = load_mem_bytes(b, base, addr, 4);
+    Word::new(r[0], r[1], r[2], r[3])
+}
+
 fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::Result<bool> {
     match inst {
         Inst::Load {
@@ -364,155 +358,39 @@ fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::
         } => {
             let width = mem_access_width_bytes(*size, "load")?;
             let base = lower_mem_base(*offset, width, "load")?;
-            let addr_word = b.get_word(*addr);
-            let a = addr_word.lo16();
-            let load_word = |b: &mut FuncBuilder, base: u16, a: Addr| -> Word {
-                let dst = b.alloc_word();
-                b.emit(Inst8::with_dst(
-                    dst.b0,
-                    Inst8Kind::LoadMem {
-                        base,
-                        addr: a,
-                        lane: 0,
-                    },
-                ));
-                b.emit(Inst8::with_dst(
-                    dst.b1,
-                    Inst8Kind::LoadMem {
-                        base,
-                        addr: a,
-                        lane: 1,
-                    },
-                ));
-                let base_hi = base + 2;
-                b.emit(Inst8::with_dst(
-                    dst.b2,
-                    Inst8Kind::LoadMem {
-                        base: base_hi,
-                        addr: a,
-                        lane: 0,
-                    },
-                ));
-                b.emit(Inst8::with_dst(
-                    dst.b3,
-                    Inst8Kind::LoadMem {
-                        base: base_hi,
-                        addr: a,
-                        lane: 1,
-                    },
-                ));
-                dst
-            };
-            if *ty == wasmparser::ValType::I32 {
-                let b0 = b.alloc_reg();
-                b.emit(Inst8::with_dst(
-                    b0,
-                    Inst8Kind::LoadMem {
-                        base,
-                        addr: a,
-                        lane: 0,
-                    },
-                ));
-                let word = if width == 1 {
-                    let fill = lower_load_fill_byte(b, b0, *signed);
-                    Word::with_fill(b0, fill)
-                } else if width == 2 {
-                    let b1 = b.alloc_reg();
-                    b.emit(Inst8::with_dst(
-                        b1,
-                        Inst8Kind::LoadMem {
-                            base,
-                            addr: a,
-                            lane: 1,
-                        },
-                    ));
-                    let fill = lower_load_fill_byte(b, b1, *signed);
-                    Word::new(b0, b1, fill, fill)
-                } else {
-                    let base_hi = base + 2;
-                    let b1 = b.alloc_reg();
-                    let b2 = b.alloc_reg();
-                    let b3 = b.alloc_reg();
-                    b.emit(Inst8::with_dst(
-                        b1,
-                        Inst8Kind::LoadMem {
-                            base,
-                            addr: a,
-                            lane: 1,
-                        },
-                    ));
-                    b.emit(Inst8::with_dst(
-                        b2,
-                        Inst8Kind::LoadMem {
-                            base: base_hi,
-                            addr: a,
-                            lane: 0,
-                        },
-                    ));
-                    b.emit(Inst8::with_dst(
-                        b3,
-                        Inst8Kind::LoadMem {
-                            base: base_hi,
-                            addr: a,
-                            lane: 1,
-                        },
-                    ));
-                    Word::new(b0, b1, b2, b3)
-                };
-                b.set_word(iref, word);
-            } else {
-                let value = match width {
-                    8 => {
-                        let lo = load_word(b, base, a);
-                        let hi = load_word(b, base + 4, a);
-                        ValueWords::two(lo, hi)
-                    }
-                    4 => {
-                        let lo = load_word(b, base, a);
+            let a = b.get_word(*addr).lo16();
+            let is_i64 = *ty == wasmparser::ValType::I64;
+            let value = match (is_i64, width) {
+                (true, 8) => {
+                    let lo = load_mem_word(b, base, a);
+                    ValueWords::two(lo, load_mem_word(b, base + 4, a))
+                }
+                (_, 4) => {
+                    let lo = load_mem_word(b, base, a);
+                    if is_i64 {
                         let fill = lower_load_fill_byte(b, lo.b3, *signed);
-                        ValueWords::two(lo, Word::new(fill, fill, fill, fill))
+                        ValueWords::two(lo, Word::with_fill(fill, fill))
+                    } else {
+                        ValueWords::one(lo)
                     }
-                    2 => {
-                        let b0 = b.alloc_reg();
-                        let b1 = b.alloc_reg();
-                        b.emit(Inst8::with_dst(
-                            b0,
-                            Inst8Kind::LoadMem {
-                                base,
-                                addr: a,
-                                lane: 0,
-                            },
-                        ));
-                        b.emit(Inst8::with_dst(
-                            b1,
-                            Inst8Kind::LoadMem {
-                                base,
-                                addr: a,
-                                lane: 1,
-                            },
-                        ));
-                        let fill = lower_load_fill_byte(b, b1, *signed);
-                        let lo_ext = Word::new(b0, b1, fill, fill);
-                        ValueWords::two(lo_ext, Word::new(fill, fill, fill, fill))
+                }
+                (_, 1 | 2) => {
+                    let r = load_mem_bytes(b, base, a, usize::from(width));
+                    let fill = lower_load_fill_byte(b, r[usize::from(width) - 1], *signed);
+                    let lo = if width == 1 {
+                        Word::with_fill(r[0], fill)
+                    } else {
+                        Word::new(r[0], r[1], fill, fill)
+                    };
+                    if is_i64 {
+                        ValueWords::two(lo, Word::with_fill(fill, fill))
+                    } else {
+                        ValueWords::one(lo)
                     }
-                    1 => {
-                        let b0 = b.alloc_reg();
-                        b.emit(Inst8::with_dst(
-                            b0,
-                            Inst8Kind::LoadMem {
-                                base,
-                                addr: a,
-                                lane: 0,
-                            },
-                        ));
-                        let fill = lower_load_fill_byte(b, b0, *signed);
-                        let lo_ext = Word::with_fill(b0, fill);
-                        ValueWords::two(lo_ext, Word::new(fill, fill, fill, fill))
-                    }
-                    _ => unreachable!("unsupported i64 load width {}", width),
-                };
-                b.set_value(iref, value);
-            }
+                }
+                _ => unreachable!("unsupported load width {}", width),
+            };
+            b.set_value(iref, value);
         }
         Inst::Store {
             ty,
@@ -523,66 +401,19 @@ fn lower_memory_inst(b: &mut FuncBuilder, inst: &Inst, iref: IrNode) -> anyhow::
         } => {
             let width = mem_access_width_bytes(*size, "store")?;
             let base = lower_mem_base(*offset, width, "store")?;
-            let addr_word = b.get_word(*addr);
+            let a = b.get_word(*addr).lo16();
             let val_value = b.get_value(*val);
-            let val_word = val_value.lo;
-            let a = addr_word.lo16();
-            b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                base,
-                addr: a,
-                lane: 0,
-                val: val_word.b0,
-            }));
-            if width >= 2 {
-                b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base,
-                    addr: a,
-                    lane: 1,
-                    val: val_word.b1,
-                }));
-            }
-            if width >= 4 {
-                let base_hi = base + 2;
-                b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base_hi,
-                    addr: a,
-                    lane: 0,
-                    val: val_word.b2,
-                }));
-                b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base_hi,
-                    addr: a,
-                    lane: 1,
-                    val: val_word.b3,
-                }));
-            }
+            let mut bytes = val_value.lo.bytes().to_vec();
             if *ty == wasmparser::ValType::I64 && width >= 8 {
                 let hi = val_value.hi.context("missing high word for i64 store")?;
-                let base_hi = base + 4;
+                bytes.extend(hi.bytes());
+            }
+            for (i, &val) in bytes.iter().take(usize::from(width)).enumerate() {
                 b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base_hi,
+                    base: base + (i as u16 & !1),
                     addr: a,
-                    lane: 0,
-                    val: hi.b0,
-                }));
-                b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base_hi,
-                    addr: a,
-                    lane: 1,
-                    val: hi.b1,
-                }));
-                let base_hi2 = base_hi + 2;
-                b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base_hi2,
-                    addr: a,
-                    lane: 0,
-                    val: hi.b2,
-                }));
-                b.emit(Inst8::no_dst(Inst8Kind::StoreMem {
-                    base: base_hi2,
-                    addr: a,
-                    lane: 1,
-                    val: hi.b3,
+                    lane: (i & 1) as u8,
+                    val,
                 }));
             }
         }
@@ -610,13 +441,7 @@ fn lower_call_io_inst(
             b.set_word(iref, word);
         }
         Inst::Random => {
-            let dst = b.alloc_word();
-            for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-                b.emit(Inst8::with_dst(
-                    dst_lane,
-                    Inst8Kind::RandomByte { lane: lane as u8 },
-                ));
-            }
+            let dst = b.emit_word_lanes(|lane| Inst8Kind::RandomByte { lane });
             b.set_word(iref, dst);
         }
         Inst::Call {
@@ -624,33 +449,19 @@ fn lower_call_io_inst(
             args,
         } => {
             let arg_words = calls::flatten_arg_values(b, args);
-            let n_params = arg_words.len();
             let (callee_entry, callee_arg_vregs) =
-                calls::build_callee_setup(ctx.allocs, *callee_id, n_params, "Call")?;
-            let cont = b.alloc_block();
+                calls::build_callee_setup(ctx.allocs, *callee_id, arg_words.len(), "Call")?;
             let spill_words =
                 analysis::collect_spill_words(live_after, &b.inst_map, &b.local_vregs);
-            b.emit_cs_save(cont, live_locals_after, &spill_words);
-
-            b.finish(Terminator8::CallSetup {
-                callee_entry: CallTarget::Pc(callee_entry),
-                cont,
-                args: arg_words,
+            calls::emit_call_with_cs(
+                b,
+                callee_entry,
+                arg_words,
                 callee_arg_vregs,
-            });
-            b.switch_to(cont);
-            b.emit_cs_restore(live_locals_after, &spill_words);
-
-            if let Some(result_ty) = ctx
-                .module
-                .func_type_at(*callee_id)
-                .and_then(|sig| sig.results().first())
-                .copied()
-            {
-                let dst = b.alloc_value(result_ty);
-                b.copy_ret_to_value(dst);
-                b.set_value(iref, dst);
-            }
+                live_locals_after,
+                &spill_words,
+            );
+            calls::finish_call_result(b, ctx.module.func_type_at(*callee_id), iref);
         }
         Inst::CallIndirect {
             type_index,

@@ -106,11 +106,7 @@ fn lower_word_lane32_op(
     rhs: Word,
     make_kind: impl Fn(Word, Word, u8) -> Inst8Kind,
 ) -> Word {
-    let dst = b.alloc_word();
-    for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-        b.emit(Inst8::with_dst(dst_lane, make_kind(lhs, rhs, lane as u8)));
-    }
-    dst
+    b.emit_word_lanes(|lane| make_kind(lhs, rhs, lane))
 }
 
 fn lower_word_bytewise_op(
@@ -170,18 +166,7 @@ fn lower_sub32_with_borrow(b: &mut FuncBuilder, lhs: Word, rhs: Word) -> (Word, 
 }
 
 fn select_word(b: &mut FuncBuilder, cond: Val8, if_true: Word, if_false: Word) -> Word {
-    let dst = b.alloc_word();
-    for (dst_lane, (true_lane, false_lane)) in dst
-        .bytes()
-        .into_iter()
-        .zip(if_true.bytes().into_iter().zip(if_false.bytes()))
-    {
-        b.emit(Inst8::with_dst(
-            dst_lane,
-            Inst8Kind::Sel(cond, true_lane, false_lane),
-        ));
-    }
-    dst
+    lower_word_bytewise_op(b, if_true, if_false, |t, f| Inst8Kind::Sel(cond, t, f))
 }
 
 fn select_value(
@@ -267,11 +252,7 @@ fn lower_add64(b: &mut FuncBuilder, lhs: ValueWords, rhs: ValueWords) -> ValueWo
         lhs.hi.expect("i64 lhs must have hi"),
         rhs.hi.expect("i64 rhs must have hi"),
     );
-    let hi = lower_add32(
-        b,
-        hi_sum,
-        Word::new(carry, Val8::imm(0), Val8::imm(0), Val8::imm(0)),
-    );
+    let hi = lower_add32(b, hi_sum, Word::narrow(carry));
     ValueWords::two(lo, hi)
 }
 
@@ -286,8 +267,7 @@ fn lower_sub64_with_borrow(
         lhs.hi.expect("i64 lhs must have hi"),
         rhs.hi.expect("i64 rhs must have hi"),
     );
-    let borrow_word = Word::new(borrow0, Val8::imm(0), Val8::imm(0), Val8::imm(0));
-    let (hi, borrow1b) = lower_sub32_with_borrow(b, hi_tmp, borrow_word);
+    let (hi, borrow1b) = lower_sub32_with_borrow(b, hi_tmp, Word::narrow(borrow0));
     let borrow = emit_bool_chain(b, &[borrow1a, borrow1b], Inst8Kind::BoolOr);
     (ValueWords::two(lo, hi), borrow)
 }
@@ -305,8 +285,7 @@ fn lower_eqz64(b: &mut FuncBuilder, value: ValueWords) -> Word {
 fn lower_extend_i32_to_i64(b: &mut FuncBuilder, value: Word, signed: bool) -> ValueWords {
     if signed {
         let fill = lower_load_fill_byte(b, value.bytes()[3], true);
-        let hi = Word::new(fill, fill, fill, fill);
-        ValueWords::two(value, hi)
+        ValueWords::two(value, Word::with_fill(fill, fill))
     } else {
         ValueWords::two(value, Word::from_u32_imm(0))
     }
@@ -326,7 +305,7 @@ fn lower_sign_extend64_from_byte(
         if check_byte < 2 { fill } else { lo_bytes[2] },
         if check_byte < 3 { fill } else { lo_bytes[3] },
     );
-    ValueWords::two(lo, Word::new(fill, fill, fill, fill))
+    ValueWords::two(lo, Word::with_fill(fill, fill))
 }
 
 fn emit_zero_check_trap(b: &mut FuncBuilder, denom: Word) {
@@ -361,9 +340,8 @@ fn lower_divrem_var(b: &mut FuncBuilder, op: BinOp, numer: Word, denom: Word) ->
         .iter()
         .rposition(|v| v.imm_value() != Some(0))
         .map_or(0, |i| i + 1);
-    let dst = b.alloc_word();
-    for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-        let kind = if rem && !signed && lane >= rem_lanes {
+    b.emit_word_lanes(|lane| {
+        if rem && !signed && usize::from(lane) >= rem_lanes {
             Inst8Kind::Copy(Val8::imm(0))
         } else {
             Inst8Kind::DivRem32Byte {
@@ -371,45 +349,32 @@ fn lower_divrem_var(b: &mut FuncBuilder, op: BinOp, numer: Word, denom: Word) ->
                 rhs: denom,
                 signed,
                 rem,
-                lane: lane as u8,
+                lane,
             }
-        };
-        b.emit(Inst8::with_dst(dst_lane, kind));
-    }
-    dst
+        }
+    })
 }
 
-fn shift_left_byte_const(b: &mut FuncBuilder, src: Val8, shift: u8) -> Val8 {
+fn shift_byte_const(b: &mut FuncBuilder, src: Val8, shift: u8, left: bool) -> Val8 {
     debug_assert!(shift <= 7);
     if shift == 0 {
         return src;
     }
     if let Some(imm) = src.imm_value() {
-        return Val8::imm(imm.wrapping_shl(u32::from(shift)));
+        return Val8::imm(if left {
+            imm.wrapping_shl(u32::from(shift))
+        } else {
+            imm >> shift
+        });
     }
 
     let dst = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        dst,
-        Inst8Kind::MulLo(src, Val8::imm(1u8 << shift)),
-    ));
-    dst
-}
-
-fn shift_right_u_byte_const(b: &mut FuncBuilder, src: Val8, shift: u8) -> Val8 {
-    debug_assert!(shift <= 7);
-    if shift == 0 {
-        return src;
-    }
-    if let Some(imm) = src.imm_value() {
-        return Val8::imm(imm >> shift);
-    }
-
-    let dst = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        dst,
-        Inst8Kind::MulHi(src, Val8::imm(1u8 << (8 - shift))),
-    ));
+    let kind = if left {
+        Inst8Kind::MulLo(src, Val8::imm(1u8 << shift))
+    } else {
+        Inst8Kind::MulHi(src, Val8::imm(1u8 << (8 - shift)))
+    };
+    b.emit(Inst8::with_dst(dst, kind));
     dst
 }
 
@@ -429,44 +394,11 @@ fn or_bytes_const_fold(b: &mut FuncBuilder, lhs: Val8, rhs: Val8) -> Val8 {
     dst
 }
 
-fn word_byte_or_fill(src: [Val8; 4], idx: usize, fill: Val8) -> Val8 {
-    src.get(idx).copied().unwrap_or(fill)
-}
-
-fn lower_shl_const_u32(b: &mut FuncBuilder, lhs: Word, rhs_const: u32) -> Word {
-    let shift = (rhs_const & 31) as u8;
-    if shift == 0 {
-        return lhs;
-    }
-
-    let src = lhs.bytes();
-    let dst = b.alloc_word();
-    let byte_shift = usize::from(shift / 8);
-    let bit_shift = shift % 8;
-    for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-        let low_src = lane
-            .checked_sub(byte_shift)
-            .map_or(Val8::imm(0), |idx| src[idx]);
-        let out = if bit_shift == 0 {
-            low_src
-        } else {
-            let shifted = shift_left_byte_const(b, low_src, bit_shift);
-            let carry_src = lane
-                .checked_sub(byte_shift + 1)
-                .map_or(Val8::imm(0), |idx| src[idx]);
-            let carry = shift_right_u_byte_const(b, carry_src, 8 - bit_shift);
-            or_bytes_const_fold(b, shifted, carry)
-        };
-        b.emit(Inst8::with_dst(dst_lane, Inst8Kind::Copy(out)));
-    }
-    dst
-}
-
-fn lower_shr_const_u32_with_fill(
+fn lower_const_shift_u32(
     b: &mut FuncBuilder,
     lhs: Word,
     shift: u8,
-    high_fill: Val8,
+    high_fill: Option<Val8>,
 ) -> Word {
     debug_assert!(shift <= 31);
     if shift == 0 {
@@ -477,14 +409,20 @@ fn lower_shr_const_u32_with_fill(
     let dst = b.alloc_word();
     let byte_shift = usize::from(shift / 8);
     let bit_shift = shift % 8;
+    let is_left = high_fill.is_none();
     for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-        let low_src = word_byte_or_fill(src, lane + byte_shift, high_fill);
+        let get_src = |delta: usize| match high_fill {
+            None => lane
+                .checked_sub(byte_shift + delta)
+                .map_or(Val8::imm(0), |idx| src[idx]),
+            Some(fill) => src.get(lane + byte_shift + delta).copied().unwrap_or(fill),
+        };
+        let low_src = get_src(0);
         let out = if bit_shift == 0 {
             low_src
         } else {
-            let shifted = shift_right_u_byte_const(b, low_src, bit_shift);
-            let carry_src = word_byte_or_fill(src, lane + byte_shift + 1, high_fill);
-            let carry = shift_left_byte_const(b, carry_src, 8 - bit_shift);
+            let shifted = shift_byte_const(b, low_src, bit_shift, is_left);
+            let carry = shift_byte_const(b, get_src(1), 8 - bit_shift, !is_left);
             or_bytes_const_fold(b, shifted, carry)
         };
         b.emit(Inst8::with_dst(dst_lane, Inst8Kind::Copy(out)));
@@ -492,63 +430,46 @@ fn lower_shr_const_u32_with_fill(
     dst
 }
 
-fn lower_shr_u_const_u32(b: &mut FuncBuilder, lhs: Word, rhs_const: u32) -> Word {
-    let shift = (rhs_const & 31) as u8;
-    lower_shr_const_u32_with_fill(b, lhs, shift, Val8::imm(0))
-}
-
-fn lower_shr_s_const_u32(b: &mut FuncBuilder, lhs: Word, rhs_const: u32) -> Word {
+fn lower_rotate_const_u32(b: &mut FuncBuilder, lhs: Word, rhs_const: u32, left: bool) -> Word {
     let shift = (rhs_const & 31) as u8;
     if shift == 0 {
         return lhs;
     }
-
-    let is_neg = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        is_neg,
-        Inst8Kind::GeU(lhs.b3, Val8::imm(0x80)),
-    ));
-    let high_fill = b.alloc_reg();
-    b.emit(Inst8::with_dst(
-        high_fill,
-        Inst8Kind::Sub(Val8::imm(0), is_neg),
-    ));
-    lower_shr_const_u32_with_fill(b, lhs, shift, high_fill)
-}
-
-fn lower_rotl_const_u32(b: &mut FuncBuilder, lhs: Word, rhs_const: u32) -> Word {
-    let shift = (rhs_const & 31) as u8;
-    if shift == 0 {
-        return lhs;
-    }
-    let left = lower_shl_const_u32(b, lhs, u32::from(shift));
-    let right = lower_shr_u_const_u32(b, lhs, u32::from(32 - shift));
-    lower_word_bytewise_op(b, left, right, Inst8Kind::Or8)
-}
-
-fn lower_rotr_const_u32(b: &mut FuncBuilder, lhs: Word, rhs_const: u32) -> Word {
-    let shift = (rhs_const & 31) as u8;
-    if shift == 0 {
-        return lhs;
-    }
-    let right = lower_shr_u_const_u32(b, lhs, u32::from(shift));
-    let left = lower_shl_const_u32(b, lhs, u32::from(32 - shift));
-    lower_word_bytewise_op(b, left, right, Inst8Kind::Or8)
+    let (a, c) = if left {
+        (
+            lower_const_shift_u32(b, lhs, shift, None),
+            lower_const_shift_u32(b, lhs, 32 - shift, Some(Val8::imm(0))),
+        )
+    } else {
+        (
+            lower_const_shift_u32(b, lhs, shift, Some(Val8::imm(0))),
+            lower_const_shift_u32(b, lhs, 32 - shift, None),
+        )
+    };
+    lower_word_bytewise_op(b, a, c, Inst8Kind::Or8)
 }
 
 fn lower_const_shift_or_rotate(b: &mut FuncBuilder, op: BinOp, lhs: Word, rhs_const: u32) -> Word {
+    let shift = (rhs_const & 31) as u8;
     match op {
-        BinOp::Shl => lower_shl_const_u32(b, lhs, rhs_const),
-        BinOp::ShrU => lower_shr_u_const_u32(b, lhs, rhs_const),
-        BinOp::ShrS => lower_shr_s_const_u32(b, lhs, rhs_const),
-        BinOp::Rotl => lower_rotl_const_u32(b, lhs, rhs_const),
-        BinOp::Rotr => lower_rotr_const_u32(b, lhs, rhs_const),
+        BinOp::Shl => lower_const_shift_u32(b, lhs, shift, None),
+        BinOp::ShrU => lower_const_shift_u32(b, lhs, shift, Some(Val8::imm(0))),
+        BinOp::ShrS => {
+            if shift == 0 {
+                return lhs;
+            }
+            let high_fill = lower_load_fill_byte(b, lhs.b3, true);
+            lower_const_shift_u32(b, lhs, shift, Some(high_fill))
+        }
+        BinOp::Rotl => lower_rotate_const_u32(b, lhs, rhs_const, true),
+        BinOp::Rotr => lower_rotate_const_u32(b, lhs, rhs_const, false),
         _ => unreachable!("expected shift/rotate op, got {op:?}"),
     }
 }
 
-fn lower_divrem_const_u32(
+fn lower_divrem_const(
     b: &mut FuncBuilder,
+    signed: bool,
     is_rem: bool,
     numer: Word,
     denom_u32: u32,
@@ -557,20 +478,32 @@ fn lower_divrem_const_u32(
         // Let runtime-trapping path handle divide-by-zero semantics.
         return None;
     }
-
     if denom_u32 == 1 {
         return Some(if is_rem { Word::from_u32_imm(0) } else { numer });
     }
-
-    if denom_u32.is_power_of_two() {
-        if is_rem {
-            let mask = Word::from_u32_imm(denom_u32 - 1);
-            return Some(lower_word_bytewise_op(b, numer, mask, Inst8Kind::And8));
-        }
-        return Some(lower_shr_u_const_u32(b, numer, denom_u32.trailing_zeros()));
+    if signed && denom_u32 as i32 == -1 {
+        return Some(if is_rem {
+            Word::from_u32_imm(0)
+        } else {
+            negate_word(b, numer)
+        });
     }
-
-    Some(lower_divrem_const_bytes(b, numer, denom_u32, false, is_rem))
+    if !signed && denom_u32.is_power_of_two() {
+        return Some(if is_rem {
+            let mask = Word::from_u32_imm(denom_u32 - 1);
+            lower_word_bytewise_op(b, numer, mask, Inst8Kind::And8)
+        } else {
+            lower_const_shift_u32(
+                b,
+                numer,
+                denom_u32.trailing_zeros() as u8,
+                Some(Val8::imm(0)),
+            )
+        });
+    }
+    Some(lower_divrem_const_bytes(
+        b, numer, denom_u32, signed, is_rem,
+    ))
 }
 
 /// One [`Inst8Kind::DivRem32ConstByte`] per result lane, with lanes above
@@ -583,9 +516,8 @@ fn lower_divrem_const_bytes(
     rem: bool,
 ) -> Word {
     let max_unsigned = crate::ir8::divrem32_const_max(denom, signed, rem);
-    let dst = b.alloc_word();
-    for (lane, dst_lane) in dst.bytes().into_iter().enumerate() {
-        let kind = if max_unsigned >> (8 * lane) == 0 {
+    b.emit_word_lanes(|lane| {
+        if max_unsigned >> (8 * lane) == 0 {
             Inst8Kind::Copy(Val8::imm(0))
         } else {
             Inst8Kind::DivRem32ConstByte {
@@ -593,56 +525,21 @@ fn lower_divrem_const_bytes(
                 denom,
                 signed,
                 rem,
-                lane: lane as u8,
+                lane,
             }
-        };
-        b.emit(Inst8::with_dst(dst_lane, kind));
-    }
-    dst
-}
-
-fn lower_divrem_const_s32(
-    b: &mut FuncBuilder,
-    is_rem: bool,
-    numer: Word,
-    denom_u32: u32,
-) -> Option<Word> {
-    if denom_u32 == 0 {
-        return None;
-    }
-
-    let denom_i32 = denom_u32 as i32;
-    if denom_i32 == 1 {
-        return Some(if is_rem { Word::from_u32_imm(0) } else { numer });
-    }
-
-    if denom_i32 == -1 {
-        return Some(if is_rem {
-            Word::from_u32_imm(0)
-        } else {
-            negate_word(b, numer)
-        });
-    }
-
-    Some(lower_divrem_const_bytes(b, numer, denom_u32, true, is_rem))
+        }
+    })
 }
 
 /// Sign-extend from `check_byte` (0 for i8, 1 for i16): copies bytes 0..=check_byte,
 /// fills the rest with the sign bit.
 fn lower_sign_extend(b: &mut FuncBuilder, operand: Word, check_byte: usize) -> Word {
     let dst = b.alloc_word();
-    let is_neg = b.alloc_reg();
     let op_bytes = operand.bytes();
-    b.emit(Inst8::with_dst(
-        is_neg,
-        Inst8Kind::GeU(op_bytes[check_byte], Val8::imm(0x80)),
-    ));
-    let fill = b.alloc_reg();
-    b.emit(Inst8::with_dst(fill, Inst8Kind::Sub(Val8::imm(0), is_neg)));
-    let dst_bytes = dst.bytes();
-    for i in 0..4 {
+    let fill = lower_load_fill_byte(b, op_bytes[check_byte], true);
+    for (i, dst_lane) in dst.bytes().into_iter().enumerate() {
         let src = if i <= check_byte { op_bytes[i] } else { fill };
-        b.emit(Inst8::with_dst(dst_bytes[i], Inst8Kind::Copy(src)));
+        b.emit(Inst8::with_dst(dst_lane, Inst8Kind::Copy(src)));
     }
     dst
 }
@@ -803,10 +700,12 @@ fn lower_terminator(
             calls::lower_tail_call_indirect(
                 b,
                 module,
-                *type_index,
-                *table_index,
-                *index,
-                args,
+                calls::IndirectSpec {
+                    type_index: *type_index,
+                    table_index: *table_index,
+                    index: *index,
+                    args,
+                },
                 allocs,
             )?;
         }
@@ -971,10 +870,70 @@ mod tests {
     }
 
     fn mk_sig(params: &[ValType], results: &[ValType]) -> crate::module::FuncType {
-        crate::module::FuncType::new(
-            params.to_vec().into_boxed_slice(),
-            results.to_vec().into_boxed_slice(),
-        )
+        crate::module::FuncType::new(params.into(), results.into())
+    }
+
+    fn mk_body(locals: Vec<ValType>, blk: BasicBlock) -> Option<crate::module::IrFuncBody> {
+        Some(crate::module::IrFuncBody::new(locals, bid(0), vec![blk]))
+    }
+
+    fn bb(insts: Vec<Inst>, terminator: Terminator) -> BasicBlock {
+        BasicBlock {
+            id: bid(0),
+            insts,
+            terminator,
+        }
+    }
+
+    fn ret(idx: usize) -> Terminator {
+        Terminator::Return(Some(r(idx)))
+    }
+
+    fn bin(op: BinOp, lhs: usize, rhs: usize) -> Inst {
+        Inst::Binary {
+            op,
+            ty: ValType::I32,
+            lhs: r(lhs),
+            rhs: r(rhs),
+        }
+    }
+
+    fn ld(size: u8, signed: bool, offset: u32, addr: usize) -> Inst {
+        Inst::Load {
+            ty: ValType::I32,
+            size,
+            signed,
+            offset,
+            addr: r(addr),
+        }
+    }
+
+    fn st(size: u8, offset: u32, addr: usize, val: usize) -> Inst {
+        Inst::Store {
+            ty: ValType::I32,
+            size,
+            offset,
+            addr: r(addr),
+            val: r(val),
+        }
+    }
+
+    fn cind(type_index: u32, table_index: u32, index: usize, args: &[usize]) -> Inst {
+        Inst::CallIndirect {
+            type_index,
+            table_index,
+            index: r(index),
+            args: args.iter().copied().map(r).collect(),
+        }
+    }
+
+    fn tcind(type_index: u32, table_index: u32, index: usize, args: &[usize]) -> Terminator {
+        Terminator::TailCallIndirect {
+            type_index,
+            table_index,
+            index: r(index),
+            args: args.iter().copied().map(r).collect(),
+        }
     }
 
     fn set_ir_functions(
@@ -985,28 +944,45 @@ mod tests {
         *module.bodies_mut() = funcs.into_iter().map(|(_, body)| body).collect();
     }
 
-    fn mk_single_main_module(main_block: BasicBlock) -> IrModule {
+    fn mk_module_with(f: impl FnOnce(&mut IrModule)) -> IrModule {
         let mut module = IrModule::new(crate::module::ModuleInfo::default(), vec![]);
         module.set_num_pages(1);
-        module.set_entry_export(Some(0));
-        set_ir_functions(
-            &mut module,
-            vec![(
-                mk_sig(&[], &[ValType::I32]),
-                Some(crate::module::IrFuncBody::new(
-                    vec![],
-                    bid(0),
-                    vec![main_block],
-                )),
-            )],
-        );
+        f(&mut module);
         module
     }
 
-    fn mk_module_with(f: impl FnOnce(&mut IrModule)) -> IrModule {
-        let mut module = IrModule::new(crate::module::ModuleInfo::default(), vec![]);
-        f(&mut module);
-        module
+    fn mk_single_main_module(main_block: BasicBlock) -> IrModule {
+        mk_module_with(|m| {
+            m.set_entry_export(Some(0));
+            set_ir_functions(
+                m,
+                vec![(mk_sig(&[], &[ValType::I32]), mk_body(vec![], main_block))],
+            );
+        })
+    }
+
+    fn mk_indirect_module(
+        types: Vec<crate::module::FuncType>,
+        table: Option<Vec<Option<u32>>>,
+        entry: u32,
+        funcs: Vec<(crate::module::FuncType, Option<crate::module::IrFuncBody>)>,
+    ) -> IrModule {
+        mk_module_with(|m| {
+            m.set_entry_export(Some(entry));
+            *m.types_mut() = types;
+            if let Some(entries) = table {
+                *m.tables_mut() = vec![crate::module::TableInfo::new(RefType::FUNCREF, entries)];
+            }
+            set_ir_functions(m, funcs);
+        })
+    }
+
+    fn mk_trivial_main_block() -> BasicBlock {
+        bb(vec![Inst::I32Const(0)], ret(0))
+    }
+
+    fn lower_ok(module: &IrModule) -> Ir8Program {
+        lower8_module(module, 65536).expect("lower8_module should succeed")
     }
 
     fn find_main_return_word(blocks: &[BasicBlock8]) -> Word {
@@ -1042,12 +1018,16 @@ mod tests {
             .count()
     }
 
-    fn mk_trivial_main_block() -> BasicBlock {
-        BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        }
+    fn collect_mem_ops(blocks: &[BasicBlock8], is_store: bool) -> Vec<(u16, u8)> {
+        blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter_map(|inst| match (is_store, inst.kind) {
+                (false, Inst8Kind::LoadMem { base, lane, .. }) => Some((base, lane)),
+                (true, Inst8Kind::StoreMem { base, lane, .. }) => Some((base, lane)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn assert_lower8_error_contains(module: &IrModule, memory_bytes_cap: u32, expected: &str) {
@@ -1061,23 +1041,50 @@ mod tests {
         );
     }
 
+    fn assert_sign_fill_from_ge80(blocks: &[BasicBlock8], fill: Val8, expected_src: Val8) {
+        assert!(
+            !fill.is_imm(),
+            "sign-fill should be a computed vreg, got {fill:?}"
+        );
+        let is_neg = match find_inst_def_kind(blocks, fill) {
+            Inst8Kind::Sub(zero, is_neg) if zero.imm_value() == Some(0) => *is_neg,
+            other => panic!(
+                "expected sign fill to come from subtracting a boolean from zero, got {other:?}"
+            ),
+        };
+        assert!(
+            matches!(find_inst_def_kind(blocks, is_neg), Inst8Kind::GeU(src, thresh) if *src == expected_src && thresh.imm_value() == Some(0x80)),
+            "expected sign fill to test the high bit with >= 0x80"
+        );
+    }
+
+    fn assert_no_cs_ops(blocks: &[BasicBlock8], msg: &str) {
+        assert!(
+            blocks
+                .iter()
+                .flat_map(|bb| bb.insts.iter())
+                .all(|inst| !matches!(
+                    inst.kind,
+                    Inst8Kind::CsStore { .. }
+                        | Inst8Kind::CsLoad { .. }
+                        | Inst8Kind::CsStorePc { .. }
+                        | Inst8Kind::CsLoadPc { .. }
+                        | Inst8Kind::CsAlloc(_)
+                        | Inst8Kind::CsFree(_)
+                )),
+            "{msg}"
+        );
+    }
+
     #[test]
     fn lower8_rejects_modules_that_exceed_function_pc_space() {
         let sig = mk_sig(&[], &[ValType::I32]);
-        let body = crate::module::IrFuncBody::new(vec![], bid(0), vec![mk_trivial_main_block()]);
-        let mut module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            set_ir_functions(
-                module,
-                (0..67)
-                    .map(|_| (sig.clone(), Some(body.clone())))
-                    .collect::<Vec<_>>(),
-            );
+        let b = mk_body(vec![], mk_trivial_main_block());
+        let mut module = mk_module_with(|m| {
+            m.set_entry_export(Some(0));
+            set_ir_functions(m, (0..67).map(|_| (sig.clone(), b.clone())).collect());
         });
-
         assert_lower8_error_contains(&module, 65536, "function PC slot");
-
         module.set_entry_export(Some(66));
         assert_lower8_error_contains(&module, 65536, "function PC slot");
     }
@@ -1089,7 +1096,6 @@ mod tests {
             ValType::I32,
             crate::module::ConstInit::I32(4096),
         ));
-
         let program = lower8_module(&module, 2048).expect("lower8_module should succeed");
         assert_eq!(program.memory_end, 2048);
     }
@@ -1101,7 +1107,6 @@ mod tests {
             ValType::I32,
             crate::module::ConstInit::I32(4096),
         ));
-
         let program = lower8_module(&module, 0).expect("lower8_module should succeed");
         assert_eq!(program.memory_end, 4096);
     }
@@ -1130,7 +1135,6 @@ mod tests {
     fn lower8_reject_memory_larger_than_16bit_addressing() {
         let mut module = mk_single_main_module(mk_trivial_main_block());
         module.set_num_pages(2);
-
         assert_lower8_error_contains(
             &module,
             65536,
@@ -1142,7 +1146,6 @@ mod tests {
     fn lower8_reject_out_of_bounds_data_segment() {
         let mut module = mk_single_main_module(mk_trivial_main_block());
         module.preloaded_data_mut().push((65535, vec![0xaa, 0xbb]));
-
         assert_lower8_error_contains(&module, 65536, "data segment out of bounds");
     }
 
@@ -1153,27 +1156,15 @@ mod tests {
             ValType::I64,
             crate::module::ConstInit::I32(0),
         ));
-
         assert_lower8_error_contains(&module, 65536, "global 0 type/init mismatch");
     }
 
     #[test]
     fn lower8_reject_out_of_range_word_mem_offset() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::Load {
-                    ty: ValType::I32,
-                    size: 32,
-                    signed: false,
-                    offset: 0x1234_5678,
-                    addr: r(0),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        });
-
+        let module = mk_single_main_module(bb(
+            vec![Inst::I32Const(0), ld(32, false, 0x1234_5678, 0)],
+            ret(1),
+        ));
         assert_lower8_error_contains(
             &module,
             65536,
@@ -1183,22 +1174,14 @@ mod tests {
 
     #[test]
     fn lower8_reject_out_of_range_halfword_mem_offset() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
+        let module = mk_single_main_module(bb(
+            vec![
                 Inst::I32Const(0),
                 Inst::I32Const(0),
-                Inst::Store {
-                    ty: ValType::I32,
-                    size: 16,
-                    offset: u16::MAX as u32,
-                    addr: r(0),
-                    val: r(1),
-                },
+                st(16, u16::MAX as u32, 0, 1),
             ],
-            terminator: Terminator::Return(Some(r(0))),
-        });
-
+            ret(0),
+        ));
         assert_lower8_error_contains(
             &module,
             65536,
@@ -1208,21 +1191,7 @@ mod tests {
 
     #[test]
     fn lower8_reject_legacy_one_byte_load_width_alias() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::Load {
-                    ty: ValType::I32,
-                    size: 1,
-                    signed: false,
-                    offset: 0,
-                    addr: r(0),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        });
-
+        let module = mk_single_main_module(bb(vec![Inst::I32Const(0), ld(1, false, 0, 0)], ret(1)));
         assert_lower8_error_contains(
             &module,
             65536,
@@ -1232,22 +1201,10 @@ mod tests {
 
     #[test]
     fn lower8_reject_legacy_four_byte_store_width_alias() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::I32Const(0),
-                Inst::Store {
-                    ty: ValType::I32,
-                    size: 4,
-                    offset: 0,
-                    addr: r(0),
-                    val: r(1),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(0))),
-        });
-
+        let module = mk_single_main_module(bb(
+            vec![Inst::I32Const(0), Inst::I32Const(0), st(4, 0, 0, 1)],
+            ret(0),
+        ));
         assert_lower8_error_contains(
             &module,
             65536,
@@ -1257,75 +1214,39 @@ mod tests {
 
     #[test]
     fn lower8_variable_divrem_lowers_inline_with_trap_path() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(100),              // 0
-                Inst::Getchar { blocking: true }, // 1
-                Inst::Binary {
-                    op: BinOp::DivU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                }, // 2
-                Inst::Binary {
-                    op: BinOp::RemU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                }, // 3
-                Inst::Binary {
-                    op: BinOp::DivS,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                }, // 4
-                Inst::Binary {
-                    op: BinOp::RemS,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                }, // 5
-                Inst::Binary {
-                    op: BinOp::Add,
-                    ty: ValType::I32,
-                    lhs: r(2),
-                    rhs: r(3),
-                }, // 6
-                Inst::Binary {
-                    op: BinOp::Add,
-                    ty: ValType::I32,
-                    lhs: r(4),
-                    rhs: r(5),
-                }, // 7
-                Inst::Binary {
-                    op: BinOp::Add,
-                    ty: ValType::I32,
-                    lhs: r(6),
-                    rhs: r(7),
-                }, // 8
+        let module = mk_single_main_module(bb(
+            vec![
+                Inst::I32Const(100),
+                Inst::Getchar { blocking: true },
+                bin(BinOp::DivU, 0, 1),
+                bin(BinOp::RemU, 0, 1),
+                bin(BinOp::DivS, 0, 1),
+                bin(BinOp::RemS, 0, 1),
+                bin(BinOp::Add, 2, 3),
+                bin(BinOp::Add, 4, 5),
+                bin(BinOp::Add, 6, 7),
             ],
-            terminator: Terminator::Return(Some(r(8))),
-        });
+            ret(8),
+        ));
 
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&module);
         assert_eq!(program.func_blocks.len(), 1, "no helper functions");
         let main_blocks = &program.func_blocks[0];
         assert!(
             !main_blocks
                 .iter()
-                .any(|bb| matches!(bb.terminator, Terminator8::CallSetup { .. })),
+                .any(|b| matches!(b.terminator, Terminator8::CallSetup { .. })),
             "variable div/rem lowers inline"
         );
         let traps = main_blocks
             .iter()
-            .filter(|bb| matches!(bb.terminator, Terminator8::Trap(TrapCode::DivisionByZero)))
+            .filter(|b| matches!(b.terminator, Terminator8::Trap(TrapCode::DivisionByZero)))
             .count();
         assert_eq!(traps, 4, "each div/rem keeps its divide-by-zero trap");
         let lanes = |want_signed: bool, want_rem: bool| -> Vec<u8> {
             main_blocks
                 .iter()
-                .flat_map(|bb| &bb.insts)
+                .flat_map(|b| &b.insts)
                 .filter_map(|inst| match inst.kind {
                     Inst8Kind::DivRem32Byte {
                         signed, rem, lane, ..
@@ -1337,32 +1258,20 @@ mod tests {
         assert_eq!(lanes(false, false), [0, 1, 2, 3]);
         assert_eq!(lanes(true, false), [0, 1, 2, 3]);
         assert_eq!(lanes(true, true), [0, 1, 2, 3]);
-        // `getchar` returns a byte: an unsigned remainder fits in lane 0.
         assert_eq!(lanes(false, true), [0]);
     }
 
     #[test]
     fn lower8_variable_divrem_uses_js_coprocessor_builtins_when_enabled() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
+        let module = mk_single_main_module(bb(
+            vec![
                 Inst::Getchar { blocking: true },
                 Inst::Getchar { blocking: true },
-                Inst::Binary {
-                    op: BinOp::DivU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::RemU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
+                bin(BinOp::DivU, 0, 1),
+                bin(BinOp::RemU, 0, 1),
             ],
-            terminator: Terminator::Return(Some(r(3))),
-        });
+            ret(3),
+        ));
 
         let program = lower8_module_with_config(
             &module,
@@ -1372,63 +1281,28 @@ mod tests {
             },
         )
         .expect("lower8_module_with_config should succeed");
-
         assert_eq!(
             program.func_blocks.len(),
             1,
             "js coprocessor mode should not append div/rem helper functions"
         );
         let main_blocks = &program.func_blocks[0];
-        assert!(
-            main_blocks.iter().any(|bb| {
-                matches!(
-                    bb.terminator,
-                    Terminator8::CallSetup { callee_entry, .. }
-                        if callee_entry == CallTarget::Builtin(BuiltinId::DivU32)
-                )
-            }),
-            "expected div_u builtin call when js coprocessor lowering is enabled"
-        );
-        assert!(
-            main_blocks.iter().any(|bb| {
-                matches!(
-                    bb.terminator,
-                    Terminator8::CallSetup { callee_entry, .. }
-                        if callee_entry == CallTarget::Builtin(BuiltinId::RemU32)
-                )
-            }),
-            "expected rem_u builtin call when js coprocessor lowering is enabled"
-        );
+        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::DivU32), 1);
+        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::RemU32), 1);
     }
 
     #[test]
     fn lower8_const_nontrivial_divrem_lowers_inline() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
+        let module = mk_single_main_module(bb(
+            vec![
                 Inst::Getchar { blocking: true },
                 Inst::I32Const(10),
-                Inst::Binary {
-                    op: BinOp::DivU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::RemS,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::Add,
-                    ty: ValType::I32,
-                    lhs: r(2),
-                    rhs: r(3),
-                },
+                bin(BinOp::DivU, 0, 1),
+                bin(BinOp::RemS, 0, 1),
+                bin(BinOp::Add, 2, 3),
             ],
-            terminator: Terminator::Return(Some(r(4))),
-        });
+            ret(4),
+        ));
 
         for js_coprocessor in [false, true] {
             let program =
@@ -1438,18 +1312,16 @@ mod tests {
             assert!(
                 !main_blocks
                     .iter()
-                    .any(|bb| matches!(bb.terminator, Terminator8::CallSetup { .. })),
+                    .any(|b| matches!(b.terminator, Terminator8::CallSetup { .. })),
                 "constant div/rem should not call a helper or builtin"
             );
             assert!(
-                program.func_blocks[1..]
-                    .iter()
-                    .all(|blocks| blocks.is_empty()),
+                program.func_blocks[1..].iter().all(|b| b.is_empty()),
                 "no div/rem helper should be emitted"
             );
             let kinds: Vec<_> = main_blocks
                 .iter()
-                .flat_map(|bb| &bb.insts)
+                .flat_map(|b| &b.insts)
                 .filter_map(|inst| match inst.kind {
                     Inst8Kind::DivRem32ConstByte {
                         denom,
@@ -1461,8 +1333,6 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            // u32::MAX / 10 fits in 29 bits, so all four quotient lanes are
-            // live; the signed remainder needs every lane for its sign.
             for lane in 0..4 {
                 assert!(kinds.contains(&(10, false, false, lane)));
                 assert!(kinds.contains(&(10, true, true, lane)));
@@ -1472,30 +1342,23 @@ mod tests {
 
     #[test]
     fn lower8_const_divrem_folds_known_zero_lanes() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
+        let module = mk_single_main_module(bb(
+            vec![
                 Inst::Getchar { blocking: true },
                 Inst::I32Const(0x0100_0001),
-                Inst::Binary {
-                    op: BinOp::DivU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
+                bin(BinOp::DivU, 0, 1),
             ],
-            terminator: Terminator::Return(Some(r(2))),
-        });
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+            ret(2),
+        ));
+        let program = lower_ok(&module);
         let lanes: Vec<u8> = program.func_blocks[0]
             .iter()
-            .flat_map(|bb| &bb.insts)
+            .flat_map(|b| &b.insts)
             .filter_map(|inst| match inst.kind {
                 Inst8Kind::DivRem32ConstByte { lane, .. } => Some(lane),
                 _ => None,
             })
             .collect();
-        // The quotient is at most 255: only lane 0 is computed.
         assert_eq!(lanes, vec![0]);
     }
 
@@ -1520,59 +1383,37 @@ mod tests {
         }
     }
 
+    fn shift_rotate_insts(second: Inst) -> BasicBlock {
+        bb(
+            vec![
+                Inst::Getchar { blocking: true },
+                second,
+                bin(BinOp::Shl, 0, 1),
+                bin(BinOp::ShrU, 0, 1),
+                bin(BinOp::ShrS, 0, 1),
+                bin(BinOp::Rotl, 0, 1),
+                bin(BinOp::Rotr, 0, 1),
+            ],
+            ret(6),
+        )
+    }
+
+    const SHIFT_BUILTINS: [BuiltinId; 5] = [
+        BuiltinId::Shl32,
+        BuiltinId::ShrU32,
+        BuiltinId::ShrS32,
+        BuiltinId::Rotl32,
+        BuiltinId::Rotr32,
+    ];
+
     #[test]
     fn lower8_const_shift_rotate_inlines_without_builtin_calls() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::Getchar { blocking: true },
-                Inst::I32Const(5),
-                Inst::Binary {
-                    op: BinOp::Shl,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::ShrU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::ShrS,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::Rotl,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::Rotr,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(6))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
-        let main_blocks = &program.func_blocks[0];
-
-        for builtin in [
-            BuiltinId::Shl32,
-            BuiltinId::ShrU32,
-            BuiltinId::ShrS32,
-            BuiltinId::Rotl32,
-            BuiltinId::Rotr32,
-        ] {
+        let program = lower_ok(&mk_single_main_module(shift_rotate_insts(Inst::I32Const(
+            5,
+        ))));
+        for builtin in SHIFT_BUILTINS {
             assert_eq!(
-                count_builtin_calls(main_blocks, builtin),
+                count_builtin_calls(&program.func_blocks[0], builtin),
                 0,
                 "constant shifts/rotates should not call {}",
                 builtin.name()
@@ -1582,273 +1423,110 @@ mod tests {
 
     #[test]
     fn lower8_variable_shift_rotate_still_calls_builtins() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::Getchar { blocking: true },
-                Inst::Getchar { blocking: true },
-                Inst::Binary {
-                    op: BinOp::Shl,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::ShrU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::ShrS,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::Rotl,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-                Inst::Binary {
-                    op: BinOp::Rotr,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(6))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
-        let main_blocks = &program.func_blocks[0];
-
-        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::Shl32), 1);
-        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::ShrU32), 1);
-        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::ShrS32), 1);
-        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::Rotl32), 1);
-        assert_eq!(count_builtin_calls(main_blocks, BuiltinId::Rotr32), 1);
+        let program = lower_ok(&mk_single_main_module(shift_rotate_insts(Inst::Getchar {
+            blocking: true,
+        })));
+        for builtin in SHIFT_BUILTINS {
+            assert_eq!(count_builtin_calls(&program.func_blocks[0], builtin), 1);
+        }
     }
 
     #[test]
     fn lower8_pow2_divu_constant_uses_inline_shift_path() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
+        let module = mk_single_main_module(bb(
+            vec![
                 Inst::Getchar { blocking: true },
                 Inst::I32Const(8),
-                Inst::Binary {
-                    op: BinOp::DivU,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                },
+                bin(BinOp::DivU, 0, 1),
             ],
-            terminator: Terminator::Return(Some(r(2))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
-        let main_blocks = &program.func_blocks[0];
-
+            ret(2),
+        ));
+        let program = lower_ok(&module);
         assert!(
-            !main_blocks
+            !program.func_blocks[0]
                 .iter()
-                .any(|bb| matches!(bb.terminator, Terminator8::CallSetup { .. })),
+                .any(|b| matches!(b.terminator, Terminator8::CallSetup { .. })),
             "div_u by a power-of-two constant should inline without call_setup"
         );
     }
 
     #[test]
     fn lower8_load8_s_sign_extends_to_word() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::Load {
-                    ty: ValType::I32,
-                    size: 8,
-                    signed: true,
-                    offset: 5,
-                    addr: r(0),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&mk_single_main_module(bb(
+            vec![Inst::I32Const(0), ld(8, true, 5, 0)],
+            ret(1),
+        )));
         let blocks = &program.func_blocks[0];
         let ret = find_main_return_word(blocks);
-
-        let loads: Vec<(u16, u8)> = blocks
-            .iter()
-            .flat_map(|bb| bb.insts.iter())
-            .filter_map(|inst| match inst.kind {
-                Inst8Kind::LoadMem { base, lane, .. } => Some((base, lane)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(loads, vec![(5, 0)], "load8_s should load only one byte");
-
+        assert_eq!(
+            collect_mem_ops(blocks, false),
+            vec![(5, 0)],
+            "load8_s should load only one byte"
+        );
         assert_eq!(ret.b1, ret.b2, "sign-fill lanes should share the same byte");
         assert_eq!(ret.b1, ret.b3);
-        assert!(
-            !ret.b1.is_imm(),
-            "sign-fill should be a computed vreg, got {:?}",
-            ret.b1
-        );
-        let is_neg = match find_inst_def_kind(blocks, ret.b1) {
-            Inst8Kind::Sub(zero, is_neg) if zero.imm_value() == Some(0) => *is_neg,
-            other => panic!(
-                "expected sign fill to come from subtracting a boolean from zero, got {other:?}"
-            ),
-        };
-        assert!(
-            matches!(find_inst_def_kind(blocks, is_neg), Inst8Kind::GeU(src, thresh) if *src == ret.b0 && thresh.imm_value() == Some(0x80)),
-            "expected load8_s sign fill to test the high bit with >= 0x80"
-        );
+        assert_sign_fill_from_ge80(blocks, ret.b1, ret.b0);
     }
 
     #[test]
     fn lower8_load16_s_sign_extends_to_word() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::Load {
-                    ty: ValType::I32,
-                    size: 16,
-                    signed: true,
-                    offset: 6,
-                    addr: r(0),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&mk_single_main_module(bb(
+            vec![Inst::I32Const(0), ld(16, true, 6, 0)],
+            ret(1),
+        )));
         let blocks = &program.func_blocks[0];
         let ret = find_main_return_word(blocks);
-
-        let loads: Vec<(u16, u8)> = blocks
-            .iter()
-            .flat_map(|bb| bb.insts.iter())
-            .filter_map(|inst| match inst.kind {
-                Inst8Kind::LoadMem { base, lane, .. } => Some((base, lane)),
-                _ => None,
-            })
-            .collect();
         assert_eq!(
-            loads,
+            collect_mem_ops(blocks, false),
             vec![(6, 0), (6, 1)],
             "load16_s should load exactly two bytes"
         );
-
         assert_eq!(ret.b2, ret.b3, "sign-fill lanes should share the same byte");
-        assert!(
-            !ret.b2.is_imm(),
-            "sign-fill should be a computed vreg, got {:?}",
-            ret.b2
-        );
-        let is_neg = match find_inst_def_kind(blocks, ret.b2) {
-            Inst8Kind::Sub(zero, is_neg) if zero.imm_value() == Some(0) => *is_neg,
-            other => panic!(
-                "expected sign fill to come from subtracting a boolean from zero, got {other:?}"
-            ),
-        };
-        assert!(
-            matches!(find_inst_def_kind(blocks, is_neg), Inst8Kind::GeU(src, thresh) if *src == ret.b1 && thresh.imm_value() == Some(0x80)),
-            "expected load16_s sign fill to test the high bit with >= 0x80"
-        );
+        assert_sign_fill_from_ge80(blocks, ret.b2, ret.b1);
     }
 
     #[test]
     fn lower8_load16_u_zero_extends_to_word() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::Load {
-                    ty: ValType::I32,
-                    size: 16,
-                    signed: false,
-                    offset: 6,
-                    addr: r(0),
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&mk_single_main_module(bb(
+            vec![Inst::I32Const(0), ld(16, false, 6, 0)],
+            ret(1),
+        )));
         let blocks = &program.func_blocks[0];
         let ret = find_main_return_word(blocks);
-
-        let loads: Vec<(u16, u8)> = blocks
-            .iter()
-            .flat_map(|bb| bb.insts.iter())
-            .filter_map(|inst| match inst.kind {
-                Inst8Kind::LoadMem { base, lane, .. } => Some((base, lane)),
-                _ => None,
-            })
-            .collect();
         assert_eq!(
-            loads,
+            collect_mem_ops(blocks, false),
             vec![(6, 0), (6, 1)],
             "load16_u should load two bytes"
         );
-
         assert_eq!(ret.b2, Val8::imm(0), "load16_u b2 should be immediate zero");
         assert_eq!(ret.b3, Val8::imm(0), "load16_u b3 should be immediate zero");
     }
 
     #[test]
     fn lower8_store16_writes_two_bytes() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![
+        let program = lower_ok(&mk_single_main_module(bb(
+            vec![
                 Inst::I32Const(0),
                 Inst::I32Const(0x1122_3344),
-                Inst::Store {
-                    ty: ValType::I32,
-                    size: 16,
-                    offset: 9,
-                    addr: r(0),
-                    val: r(1),
-                },
+                st(16, 9, 0, 1),
             ],
-            terminator: Terminator::Return(Some(r(0))),
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
-        let blocks = &program.func_blocks[0];
-        let mut stores: Vec<(u16, u8)> = blocks
-            .iter()
-            .flat_map(|bb| bb.insts.iter())
-            .filter_map(|inst| match inst.kind {
-                Inst8Kind::StoreMem { base, lane, .. } => Some((base, lane)),
-                _ => None,
-            })
-            .collect();
+            ret(0),
+        )));
+        let mut stores = collect_mem_ops(&program.func_blocks[0], true);
         stores.sort_unstable();
         assert_eq!(stores, vec![(9, 0), (9, 1)]);
     }
 
     #[test]
     fn lower8_table_size_returns_table_entry_count() {
-        let mut module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::TableSize(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        });
+        let mut module = mk_single_main_module(bb(vec![Inst::TableSize(0)], ret(0)));
         module.tables_mut().push(crate::module::TableInfo::new(
             RefType::FUNCREF,
             vec![None, None, Some(0)],
         ));
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
-        let ret = find_main_return_word(&program.func_blocks[0]);
+        let program = lower_ok(&module);
         assert_eq!(
-            ret,
+            find_main_return_word(&program.func_blocks[0]),
             Word::from_u32_imm(3),
             "table.size should lower to the table's entry count"
         );
@@ -1856,12 +1534,7 @@ mod tests {
 
     #[test]
     fn lower8_table_size_rejects_missing_table() {
-        let module = mk_single_main_module(BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::TableSize(1)],
-            terminator: Terminator::Return(Some(r(0))),
-        });
-
+        let module = mk_single_main_module(bb(vec![Inst::TableSize(1)], ret(0)));
         assert_lower8_error_contains(
             &module,
             65536,
@@ -1871,154 +1544,80 @@ mod tests {
 
     #[test]
     fn lower8_call_spills_live_non_local_address_word() {
-        let fib_sig = mk_sig(&[ValType::I32], &[ValType::I32]);
-        let main_sig = mk_sig(&[], &[ValType::I32]);
-
-        let fib_block = BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::LocalGet(0), // 0: n
-                Inst::I32Const(4), // 1
-                Inst::Binary {
-                    op: BinOp::Mul,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(1),
-                }, // 2: n*4
-                Inst::I32Const(16), // 3: memo base
-                Inst::Binary {
-                    op: BinOp::Add,
-                    ty: ValType::I32,
-                    lhs: r(3),
-                    rhs: r(2),
-                }, // 4: addr
-                Inst::I32Const(1), // 5
-                Inst::Binary {
-                    op: BinOp::Sub,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(5),
-                }, // 6: n-1
+        let fib_block = bb(
+            vec![
+                Inst::LocalGet(0),
+                Inst::I32Const(4),
+                bin(BinOp::Mul, 0, 1),
+                Inst::I32Const(16),
+                bin(BinOp::Add, 3, 2),
+                Inst::I32Const(1),
+                bin(BinOp::Sub, 0, 5),
                 Inst::Call {
                     func: 0,
                     args: vec![r(6)],
-                }, // 7
-                Inst::I32Const(2), // 8
-                Inst::Binary {
-                    op: BinOp::Sub,
-                    ty: ValType::I32,
-                    lhs: r(0),
-                    rhs: r(8),
-                }, // 9: n-2
+                },
+                Inst::I32Const(2),
+                bin(BinOp::Sub, 0, 8),
                 Inst::Call {
                     func: 0,
                     args: vec![r(9)],
-                }, // 10
-                Inst::Binary {
-                    op: BinOp::Add,
-                    ty: ValType::I32,
-                    lhs: r(7),
-                    rhs: r(10),
-                }, // 11: fib(n-1)+fib(n-2)
-                Inst::Store {
-                    ty: ValType::I32,
-                    size: 32,
-                    offset: 0,
-                    addr: r(4),
-                    val: r(11),
-                }, // 12: memo[n] = sum
+                },
+                bin(BinOp::Add, 7, 10),
+                st(32, 0, 4, 11),
             ],
-            terminator: Terminator::Return(Some(r(11))),
-        };
-
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![
+            ret(11),
+        );
+        let main_block = bb(
+            vec![
                 Inst::I32Const(8),
                 Inst::Call {
                     func: 0,
                     args: vec![r(0)],
                 },
             ],
-            terminator: Terminator::Return(Some(r(1))),
-        };
+            ret(1),
+        );
+        let module = mk_indirect_module(
+            vec![],
+            None,
+            1,
+            vec![
+                (
+                    mk_sig(&[ValType::I32], &[ValType::I32]),
+                    mk_body(vec![ValType::I32], fib_block),
+                ),
+                (mk_sig(&[], &[ValType::I32]), mk_body(vec![], main_block)),
+            ],
+        );
 
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(1));
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        fib_sig.clone(),
-                        Some(crate::module::IrFuncBody::new(
-                            vec![ValType::I32],
-                            bid(0),
-                            vec![fib_block],
-                        )),
-                    ),
-                    (
-                        main_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![main_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&module);
         let fib_blocks = &program.func_blocks[0];
+        let addr = fib_blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|inst| match inst.kind {
+                Inst8Kind::StoreMem { base: 0, addr, .. } => Some(addr),
+                _ => None,
+            })
+            .expect("expected lowered memo store");
 
-        let mut memo_store_addr: Option<crate::ir8::Addr> = None;
-        for blk in fib_blocks {
-            for inst in &blk.insts {
-                if let Inst8Kind::StoreMem { base, addr, .. } = &inst.kind
-                    && *base == 0
-                {
-                    memo_store_addr = Some(*addr);
-                    break;
-                }
-            }
-            if memo_store_addr.is_some() {
-                break;
-            }
-        }
-        let addr = memo_store_addr.expect("expected lowered memo store");
-
-        // One local word (n) => byte offsets [0..3] are local saves. Any spill must be >= 4.
         let spill_base = 4u16;
-        let mut lo_spilled = false;
-        let mut hi_spilled = false;
-        let mut lo_restored = false;
-        let mut hi_restored = false;
-
-        for blk in fib_blocks {
-            for inst in &blk.insts {
-                match &inst.kind {
-                    Inst8Kind::CsStore { offset, val } if *offset >= spill_base => {
-                        if addr.lo.reg_index() == val.reg_index() {
-                            lo_spilled = true;
-                        }
-                        if addr.hi.reg_index() == val.reg_index() {
-                            hi_spilled = true;
-                        }
-                    }
-                    Inst8Kind::CsLoad { offset } if *offset >= spill_base => {
-                        if addr.lo.reg_index() == inst.dst.unwrap().reg_index() {
-                            lo_restored = true;
-                        }
-                        if addr.hi.reg_index() == inst.dst.unwrap().reg_index() {
-                            hi_restored = true;
-                        }
-                    }
-                    _ => {}
+        let (mut lo_spilled, mut hi_spilled, mut lo_restored, mut hi_restored) =
+            (false, false, false, false);
+        for inst in fib_blocks.iter().flat_map(|b| &b.insts) {
+            match &inst.kind {
+                Inst8Kind::CsStore { offset, val } if *offset >= spill_base => {
+                    lo_spilled |= addr.lo.reg_index() == val.reg_index();
+                    hi_spilled |= addr.hi.reg_index() == val.reg_index();
                 }
+                Inst8Kind::CsLoad { offset } if *offset >= spill_base => {
+                    lo_restored |= addr.lo.reg_index() == inst.dst.unwrap().reg_index();
+                    hi_restored |= addr.hi.reg_index() == inst.dst.unwrap().reg_index();
+                }
+                _ => {}
             }
         }
-
         assert!(
             lo_spilled,
             "memo address lo byte was not spilled around call"
@@ -2040,571 +1639,270 @@ mod tests {
     #[test]
     fn lower8_call_indirect_uses_dispatch_and_callstack_ra() {
         let callee_sig = mk_sig(&[ValType::I32], &[ValType::I32]);
-        let main_sig = mk_sig(&[], &[ValType::I32]);
-
-        let callee_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::LocalGet(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(7),
-                Inst::I32Const(0),
-                Inst::CallIndirect {
-                    type_index: 0,
-                    table_index: 0,
-                    index: r(1),
-                    args: vec![r(0)],
-                },
+        let module = mk_indirect_module(
+            vec![callee_sig.clone()],
+            Some(vec![Some(0)]),
+            1,
+            vec![
+                (
+                    callee_sig,
+                    mk_body(vec![ValType::I32], bb(vec![Inst::LocalGet(0)], ret(0))),
+                ),
+                (
+                    mk_sig(&[], &[ValType::I32]),
+                    mk_body(
+                        vec![],
+                        bb(
+                            vec![Inst::I32Const(7), Inst::I32Const(0), cind(0, 0, 1, &[0])],
+                            ret(2),
+                        ),
+                    ),
+                ),
             ],
-            terminator: Terminator::Return(Some(r(2))),
-        };
+        );
 
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(1));
-            *module.types_mut() = vec![callee_sig.clone()];
-            *module.tables_mut() = vec![crate::module::TableInfo::new(
-                RefType::FUNCREF,
-                vec![Some(0)],
-            )];
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        callee_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![ValType::I32],
-                            bid(0),
-                            vec![callee_block],
-                        )),
-                    ),
-                    (
-                        main_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![main_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&module);
         let main_blocks = &program.func_blocks[1];
-
         assert!(
             main_blocks
                 .iter()
-                .any(|bb| matches!(bb.terminator, Terminator8::Switch { .. })),
+                .any(|b| matches!(b.terminator, Terminator8::Switch { .. })),
             "expected indirect call dispatch switch in main"
         );
         assert!(
-            main_blocks.iter().any(|bb| matches!(
-                bb.terminator,
-                Terminator8::CallSetup { callee_entry, .. }
-                    if callee_entry == CallTarget::Pc(Pc::new(0))
-            )),
+            main_blocks.iter().any(|b| matches!(b.terminator, Terminator8::CallSetup { callee_entry, .. } if callee_entry == CallTarget::Pc(Pc::new(0)))),
             "expected call_indirect to call function 0"
         );
         assert!(
             main_blocks
                 .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .any(|inst| matches!(inst.kind, Inst8Kind::CsStorePc { .. })),
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.kind, Inst8Kind::CsStorePc { .. })),
             "expected call_indirect to spill RA onto the call stack"
         );
         assert!(
             main_blocks
                 .iter()
-                .any(|bb| matches!(bb.terminator, Terminator8::Trap(TrapCode::Unreachable))),
+                .any(|b| matches!(b.terminator, Terminator8::Trap(TrapCode::Unreachable))),
             "expected invalid indirect targets to trap"
         );
     }
 
     #[test]
     fn lower8_call_indirect_rejects_missing_table() {
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::CallIndirect {
-                    type_index: 0,
-                    table_index: 1,
-                    index: r(0),
-                    args: vec![],
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            *module.types_mut() = vec![mk_sig(&[], &[ValType::I32])];
-            set_ir_functions(
-                module,
-                vec![(
-                    mk_sig(&[], &[ValType::I32]),
-                    Some(crate::module::IrFuncBody::new(
-                        vec![],
-                        bid(0),
-                        vec![main_block],
-                    )),
-                )],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("missing call_indirect table should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("call_indirect references table 1 which does not exist"),
-            "unexpected lower8 error: {msg}"
+        let sig = mk_sig(&[], &[ValType::I32]);
+        let module = mk_indirect_module(
+            vec![sig.clone()],
+            None,
+            0,
+            vec![(
+                sig,
+                mk_body(
+                    vec![],
+                    bb(vec![Inst::I32Const(0), cind(0, 1, 0, &[])], ret(1)),
+                ),
+            )],
+        );
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "call_indirect references table 1 which does not exist",
         );
     }
 
     #[test]
     fn lower8_call_indirect_rejects_signature_arg_mismatch() {
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::CallIndirect {
-                    type_index: 0,
-                    table_index: 0,
-                    index: r(0),
-                    args: vec![],
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            *module.types_mut() = vec![mk_sig(&[ValType::I32], &[ValType::I32])];
-            *module.tables_mut() =
-                vec![crate::module::TableInfo::new(RefType::FUNCREF, vec![None])];
-            set_ir_functions(
-                module,
-                vec![(
-                    mk_sig(&[], &[ValType::I32]),
-                    Some(crate::module::IrFuncBody::new(
-                        vec![],
-                        bid(0),
-                        vec![main_block],
-                    )),
-                )],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("call_indirect arg mismatch should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("call_indirect type 0 expects 1 arg word(s), got 0"),
-            "unexpected lower8 error: {msg}"
+        let module = mk_indirect_module(
+            vec![mk_sig(&[ValType::I32], &[ValType::I32])],
+            Some(vec![None]),
+            0,
+            vec![(
+                mk_sig(&[], &[ValType::I32]),
+                mk_body(
+                    vec![],
+                    bb(vec![Inst::I32Const(0), cind(0, 0, 0, &[])], ret(1)),
+                ),
+            )],
+        );
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "call_indirect type 0 expects 1 arg word(s), got 0",
         );
     }
 
     #[test]
     fn lower8_call_indirect_rejects_table_larger_than_256_entries() {
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![
-                Inst::I32Const(0),
-                Inst::CallIndirect {
-                    type_index: 0,
-                    table_index: 0,
-                    index: r(0),
-                    args: vec![],
-                },
-            ],
-            terminator: Terminator::Return(Some(r(1))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            *module.types_mut() = vec![mk_sig(&[], &[ValType::I32])];
-            *module.tables_mut() = vec![crate::module::TableInfo::new(
-                RefType::FUNCREF,
-                vec![None; 257],
-            )];
-            set_ir_functions(
-                module,
-                vec![(
-                    mk_sig(&[], &[ValType::I32]),
-                    Some(crate::module::IrFuncBody::new(
-                        vec![],
-                        bid(0),
-                        vec![main_block],
-                    )),
-                )],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("oversized call_indirect table should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("call_indirect table 0 has 257 entries; max supported is 256"),
-            "unexpected lower8 error: {msg}"
+        let sig = mk_sig(&[], &[ValType::I32]);
+        let module = mk_indirect_module(
+            vec![sig.clone()],
+            Some(vec![None; 257]),
+            0,
+            vec![(
+                sig,
+                mk_body(
+                    vec![],
+                    bb(vec![Inst::I32Const(0), cind(0, 0, 0, &[])], ret(1)),
+                ),
+            )],
+        );
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "call_indirect table 0 has 257 entries; max supported is 256",
         );
     }
 
     #[test]
     fn lower8_tail_call_direct_skips_caller_callstack_traffic() {
-        let callee_sig = mk_sig(&[ValType::I32], &[ValType::I32]);
-        let caller_sig = mk_sig(&[], &[ValType::I32]);
-
-        let callee_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::LocalGet(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let caller_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(42)],
-            terminator: Terminator::TailCall {
-                func: 0,
-                args: vec![r(0)],
-            },
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        callee_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![ValType::I32],
-                            bid(0),
-                            vec![callee_block],
-                        )),
+        let module = mk_indirect_module(
+            vec![],
+            None,
+            0,
+            vec![
+                (
+                    mk_sig(&[ValType::I32], &[ValType::I32]),
+                    mk_body(vec![ValType::I32], bb(vec![Inst::LocalGet(0)], ret(0))),
+                ),
+                (
+                    mk_sig(&[], &[ValType::I32]),
+                    mk_body(
+                        vec![],
+                        bb(
+                            vec![Inst::I32Const(42)],
+                            Terminator::TailCall {
+                                func: 0,
+                                args: vec![r(0)],
+                            },
+                        ),
                     ),
-                    (
-                        caller_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![caller_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+                ),
+            ],
+        );
+        let program = lower_ok(&module);
         let caller_blocks = &program.func_blocks[1];
-
-        assert!(caller_blocks.iter().any(|bb| matches!(
-            bb.terminator,
-            Terminator8::CallSetup {
-                callee_entry,
-                cont,
-                ..
-            } if callee_entry == CallTarget::Pc(Pc::new(0)) && cont == Pc::new(0)
+        assert!(caller_blocks.iter().any(|b| matches!(
+            b.terminator,
+            Terminator8::CallSetup { callee_entry, cont, .. }
+                if callee_entry == CallTarget::Pc(Pc::new(0)) && cont == Pc::new(0)
         )));
-        assert!(
-            caller_blocks
-                .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .all(|inst| !matches!(
-                    inst.kind,
-                    Inst8Kind::CsStore { .. }
-                        | Inst8Kind::CsLoad { .. }
-                        | Inst8Kind::CsStorePc { .. }
-                        | Inst8Kind::CsLoadPc { .. }
-                        | Inst8Kind::CsAlloc(_)
-                        | Inst8Kind::CsFree(_)
-                )),
-            "tail-call direct should not emit caller callstack save/restore instructions"
+        assert_no_cs_ops(
+            caller_blocks,
+            "tail-call direct should not emit caller callstack save/restore instructions",
         );
     }
 
     #[test]
     fn lower8_tail_call_indirect_direct_target_skips_caller_callstack_traffic() {
         let callee_sig = mk_sig(&[ValType::I32], &[ValType::I32]);
-        let caller_sig = mk_sig(&[], &[ValType::I32]);
-
-        let callee_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::LocalGet(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let caller_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(7), Inst::I32Const(0)],
-            terminator: Terminator::TailCallIndirect {
-                type_index: 0,
-                table_index: 0,
-                index: r(1),
-                args: vec![r(0)],
-            },
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            *module.types_mut() = vec![callee_sig.clone()];
-            *module.tables_mut() = vec![crate::module::TableInfo::new(
-                RefType::FUNCREF,
-                vec![Some(0)],
-            )];
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        callee_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![ValType::I32],
-                            bid(0),
-                            vec![callee_block],
-                        )),
+        let module = mk_indirect_module(
+            vec![callee_sig.clone()],
+            Some(vec![Some(0)]),
+            0,
+            vec![
+                (
+                    callee_sig,
+                    mk_body(vec![ValType::I32], bb(vec![Inst::LocalGet(0)], ret(0))),
+                ),
+                (
+                    mk_sig(&[], &[ValType::I32]),
+                    mk_body(
+                        vec![],
+                        bb(
+                            vec![Inst::I32Const(7), Inst::I32Const(0)],
+                            tcind(0, 0, 1, &[0]),
+                        ),
                     ),
-                    (
-                        caller_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![caller_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+                ),
+            ],
+        );
+        let program = lower_ok(&module);
         let caller_blocks = &program.func_blocks[1];
-
         assert!(
             caller_blocks
                 .iter()
-                .any(|bb| matches!(bb.terminator, Terminator8::Switch { .. })),
+                .any(|b| matches!(b.terminator, Terminator8::Switch { .. })),
             "expected indirect dispatch switch in caller"
         );
-        assert!(caller_blocks.iter().any(|bb| matches!(
-            bb.terminator,
-            Terminator8::CallSetup {
-                callee_entry,
-                cont,
-                ..
-            } if callee_entry == CallTarget::Pc(Pc::new(0)) && cont == Pc::new(0)
+        assert!(caller_blocks.iter().any(|b| matches!(
+            b.terminator,
+            Terminator8::CallSetup { callee_entry, cont, .. }
+                if callee_entry == CallTarget::Pc(Pc::new(0)) && cont == Pc::new(0)
         )));
-        assert!(
-            caller_blocks
-                .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .all(|inst| !matches!(
-                    inst.kind,
-                    Inst8Kind::CsStore { .. }
-                        | Inst8Kind::CsLoad { .. }
-                        | Inst8Kind::CsStorePc { .. }
-                        | Inst8Kind::CsLoadPc { .. }
-                        | Inst8Kind::CsAlloc(_)
-                        | Inst8Kind::CsFree(_)
-                )),
-            "tail-call indirect direct target should not emit caller callstack save/restore instructions"
+        assert_no_cs_ops(
+            caller_blocks,
+            "tail-call indirect direct target should not emit caller callstack save/restore instructions",
         );
     }
 
     #[test]
     fn lower8_tail_call_rejects_missing_function() {
-        let helper_sig = mk_sig(&[], &[ValType::I32]);
-        let main_sig = mk_sig(&[], &[ValType::I32]);
-
-        let helper_block = BasicBlock {
-            id: bid(0),
-            insts: vec![],
-            terminator: Terminator::TailCall {
-                func: 99,
-                args: vec![],
-            },
-        };
-
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(1));
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        helper_sig,
-                        Some(crate::module::IrFuncBody::new(
+        let sig = mk_sig(&[], &[ValType::I32]);
+        let module = mk_indirect_module(
+            vec![],
+            None,
+            1,
+            vec![
+                (
+                    sig.clone(),
+                    mk_body(
+                        vec![],
+                        bb(
                             vec![],
-                            bid(0),
-                            vec![helper_block],
-                        )),
+                            Terminator::TailCall {
+                                func: 99,
+                                args: vec![],
+                            },
+                        ),
                     ),
-                    (
-                        main_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![main_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("tail_call to missing function should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("tail_call references missing function 99"),
-            "unexpected lower8 error: {msg}"
+                ),
+                (sig, mk_body(vec![], mk_trivial_main_block())),
+            ],
         );
+        assert_lower8_error_contains(&module, 65536, "tail_call references missing function 99");
     }
 
     #[test]
     fn lower8_tail_call_indirect_rejects_signature_arg_mismatch() {
-        let helper_sig = mk_sig(&[], &[ValType::I32]);
-        let main_sig = mk_sig(&[], &[ValType::I32]);
-
-        let helper_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::TailCallIndirect {
-                type_index: 0,
-                table_index: 0,
-                index: r(0),
-                args: vec![],
-            },
-        };
-
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(1));
-            *module.types_mut() = vec![mk_sig(&[ValType::I32], &[ValType::I32])];
-            *module.tables_mut() =
-                vec![crate::module::TableInfo::new(RefType::FUNCREF, vec![None])];
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        helper_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![helper_block],
-                        )),
-                    ),
-                    (
-                        main_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![main_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("tail_call_indirect arg mismatch should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("tail_call_indirect type 0 expects 1 arg word(s), got 0"),
-            "unexpected lower8 error: {msg}"
+        let sig = mk_sig(&[], &[ValType::I32]);
+        let module = mk_indirect_module(
+            vec![mk_sig(&[ValType::I32], &[ValType::I32])],
+            Some(vec![None]),
+            1,
+            vec![
+                (
+                    sig.clone(),
+                    mk_body(vec![], bb(vec![Inst::I32Const(0)], tcind(0, 0, 0, &[]))),
+                ),
+                (sig, mk_body(vec![], mk_trivial_main_block())),
+            ],
+        );
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "tail_call_indirect type 0 expects 1 arg word(s), got 0",
         );
     }
 
     #[test]
     fn lower8_tail_call_indirect_rejects_table_larger_than_256_entries() {
-        let helper_sig = mk_sig(&[], &[ValType::I32]);
-        let main_sig = mk_sig(&[], &[ValType::I32]);
-
-        let helper_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::TailCallIndirect {
-                type_index: 0,
-                table_index: 0,
-                index: r(0),
-                args: vec![],
-            },
-        };
-
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(1));
-            *module.types_mut() = vec![mk_sig(&[], &[ValType::I32])];
-            *module.tables_mut() = vec![crate::module::TableInfo::new(
-                RefType::FUNCREF,
-                vec![None; 257],
-            )];
-            set_ir_functions(
-                module,
-                vec![
-                    (
-                        helper_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![helper_block],
-                        )),
-                    ),
-                    (
-                        main_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![main_block],
-                        )),
-                    ),
-                ],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("oversized tail_call_indirect table should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("tail_call_indirect table 0 has 257 entries; max supported is 256"),
-            "unexpected lower8 error: {msg}"
+        let sig = mk_sig(&[], &[ValType::I32]);
+        let module = mk_indirect_module(
+            vec![sig.clone()],
+            Some(vec![None; 257]),
+            1,
+            vec![
+                (
+                    sig.clone(),
+                    mk_body(vec![], bb(vec![Inst::I32Const(0)], tcind(0, 0, 0, &[]))),
+                ),
+                (sig, mk_body(vec![], mk_trivial_main_block())),
+            ],
+        );
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "tail_call_indirect table 0 has 257 entries; max supported is 256",
         );
     }
 
@@ -2612,174 +1910,88 @@ mod tests {
     fn lower8_tail_call_indirect_builtin_returns_through_caller_ra() {
         let putchar_sig = mk_sig(&[ValType::I32], &[ValType::I32]);
         let main_sig = mk_sig(&[], &[ValType::I32]);
-
-        let caller_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(b'X' as i32), Inst::I32Const(0)],
-            terminator: Terminator::TailCallIndirect {
-                type_index: 0,
-                table_index: 0,
-                index: r(1),
-                args: vec![r(0)],
-            },
-        };
-
-        let main_block = BasicBlock {
-            id: bid(0),
-            insts: vec![Inst::I32Const(0)],
-            terminator: Terminator::Return(Some(r(0))),
-        };
-
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_num_imported_funcs(1);
-            module.set_host_import(0, crate::module::HostFn::Putchar);
-            module.set_entry_export(Some(2));
-            *module.types_mut() = vec![putchar_sig.clone()];
-            *module.tables_mut() = vec![crate::module::TableInfo::new(
-                RefType::FUNCREF,
-                vec![Some(0)],
-            )];
-            set_ir_functions(
-                module,
-                vec![
-                    (putchar_sig.clone(), None),
-                    (
-                        main_sig.clone(),
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![caller_block],
-                        )),
+        let mut module = mk_indirect_module(
+            vec![putchar_sig.clone()],
+            Some(vec![Some(0)]),
+            2,
+            vec![
+                (putchar_sig, None),
+                (
+                    main_sig.clone(),
+                    mk_body(
+                        vec![],
+                        bb(
+                            vec![Inst::I32Const(b'X' as i32), Inst::I32Const(0)],
+                            tcind(0, 0, 1, &[0]),
+                        ),
                     ),
-                    (
-                        main_sig,
-                        Some(crate::module::IrFuncBody::new(
-                            vec![],
-                            bid(0),
-                            vec![main_block],
-                        )),
-                    ),
-                ],
-            );
-        });
+                ),
+                (main_sig, mk_body(vec![], mk_trivial_main_block())),
+            ],
+        );
+        module.set_num_imported_funcs(1);
+        module.set_host_import(0, crate::module::HostFn::Putchar);
 
-        let program = lower8_module(&module, 65536).expect("lower8_module should succeed");
+        let program = lower_ok(&module);
         let caller_blocks = &program.func_blocks[1];
         assert!(
             caller_blocks
                 .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .any(|inst| matches!(inst.kind, Inst8Kind::Putchar(_))),
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.kind, Inst8Kind::Putchar(_))),
             "expected builtin putchar path in tail_call_indirect"
         );
         assert!(
             caller_blocks
                 .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .any(|inst| matches!(inst.kind, Inst8Kind::CsFree(1))),
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.kind, Inst8Kind::CsFree(1))),
             "expected tail_call_indirect builtin path to pop caller RA"
         );
         assert!(
             caller_blocks
                 .iter()
-                .flat_map(|bb| bb.insts.iter())
-                .any(|inst| matches!(inst.kind, Inst8Kind::CsLoadPc { offset: 0 })),
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.kind, Inst8Kind::CsLoadPc { offset: 0 })),
             "expected tail_call_indirect builtin path to reload caller RA"
         );
         assert!(
             caller_blocks
                 .iter()
-                .any(|bb| matches!(bb.terminator, Terminator8::Return { .. })),
+                .any(|b| matches!(b.terminator, Terminator8::Return { .. })),
             "expected builtin tail_call_indirect to return through caller RA"
         );
     }
 
     #[test]
     fn lower8_main_tail_call_terminator_is_rejected() {
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            set_ir_functions(
-                module,
-                vec![(
-                    mk_sig(&[], &[ValType::I32]),
-                    Some(crate::module::IrFuncBody::new(
-                        vec![],
-                        bid(0),
-                        vec![BasicBlock {
-                            id: bid(0),
-                            insts: vec![],
-                            terminator: Terminator::TailCall {
-                                func: 0,
-                                args: vec![],
-                            },
-                        }],
-                    )),
-                )],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("main tail_call should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("entry function '_start' must not contain tail_call terminators"),
-            "unexpected lower8 error: {msg}"
+        let module = mk_single_main_module(bb(
+            vec![],
+            Terminator::TailCall {
+                func: 0,
+                args: vec![],
+            },
+        ));
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "entry function '_start' must not contain tail_call terminators",
         );
     }
 
     #[test]
     fn lower8_main_tail_call_indirect_terminator_is_rejected() {
-        let module = mk_module_with(|module| {
-            module.set_num_pages(1);
-            module.set_entry_export(Some(0));
-            set_ir_functions(
-                module,
-                vec![(
-                    mk_sig(&[], &[ValType::I32]),
-                    Some(crate::module::IrFuncBody::new(
-                        vec![],
-                        bid(0),
-                        vec![BasicBlock {
-                            id: bid(0),
-                            insts: vec![Inst::I32Const(0)],
-                            terminator: Terminator::TailCallIndirect {
-                                type_index: 0,
-                                table_index: 0,
-                                index: r(0),
-                                args: vec![],
-                            },
-                        }],
-                    )),
-                )],
-            );
-        });
-
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("main tail_call_indirect should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("entry function '_start' must not contain tail_call_indirect terminators"),
-            "unexpected lower8 error: {msg}"
+        let module = mk_single_main_module(bb(vec![Inst::I32Const(0)], tcind(0, 0, 0, &[])));
+        assert_lower8_error_contains(
+            &module,
+            65536,
+            "entry function '_start' must not contain tail_call_indirect terminators",
         );
     }
 
     #[test]
     fn lower8_reject_module_without_start_export() {
         let module = IrModule::new(crate::module::ModuleInfo::default(), vec![]);
-        let err = match lower8_module(&module, 65536) {
-            Ok(_) => panic!("module without _start export should fail"),
-            Err(err) => err,
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("no '_start' export"),
-            "unexpected lower8 error: {msg}"
-        );
+        assert_lower8_error_contains(&module, 65536, "no '_start' export");
     }
 }

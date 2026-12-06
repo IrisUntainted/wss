@@ -61,23 +61,19 @@ impl Word {
         Self { b0, b1, b2, b3 }
     }
     pub const fn from_u32_imm(value: u32) -> Self {
+        let [b0, b1, b2, b3] = value.to_le_bytes();
         Self {
-            b0: Val8::imm((value & 0xff) as u8),
-            b1: Val8::imm(((value >> 8) & 0xff) as u8),
-            b2: Val8::imm(((value >> 16) & 0xff) as u8),
-            b3: Val8::imm(((value >> 24) & 0xff) as u8),
+            b0: Val8::imm(b0),
+            b1: Val8::imm(b1),
+            b2: Val8::imm(b2),
+            b3: Val8::imm(b3),
         }
     }
 
     // Zero-extend a single byte into a Word. b1..b3 are immediate zero, so
     // downstream ops materialize the zeros as literals instead of vreg fills.
     pub const fn narrow(b0: Val8) -> Self {
-        Self {
-            b0,
-            b1: Val8::imm(0),
-            b2: Val8::imm(0),
-            b3: Val8::imm(0),
-        }
+        Self::with_fill(b0, Val8::imm(0))
     }
 
     // Build a Word with `b0` as the low byte and a shared `fill` byte
@@ -95,39 +91,22 @@ impl Word {
         [self.b0, self.b1, self.b2, self.b3]
     }
     pub fn byte(self, lane: u8) -> Val8 {
-        match lane {
-            0 => self.b0,
-            1 => self.b1,
-            2 => self.b2,
-            3 => self.b3,
-            _ => unreachable!("word lane must be in 0..=3"),
-        }
+        self.bytes()[usize::from(lane)]
     }
     pub fn uses_through_lane(self, lane: u8) -> Vec<Val8> {
-        self.bytes()
-            .into_iter()
-            .take(usize::from(lane) + 1)
-            .filter(|r| !r.is_imm())
-            .collect()
+        vregs(&self.bytes()[..(usize::from(lane) + 1).min(4)])
     }
     /// Value of bytes `0..=lane` when they are all immediates.
     pub fn imm_prefix(self, lane: u8) -> Option<u32> {
-        let mut out = 0u32;
-        for (idx, byte) in self
-            .bytes()
-            .into_iter()
+        self.bytes()[..(usize::from(lane) + 1).min(4)]
+            .iter()
             .enumerate()
-            .take(usize::from(lane) + 1)
-        {
-            out |= u32::from(byte.imm_value()?) << (8 * idx);
-        }
-        Some(out)
+            .try_fold(0u32, |acc, (idx, byte)| {
+                Some(acc | (u32::from(byte.imm_value()?) << (8 * idx)))
+            })
     }
     pub fn lo16(self) -> Addr {
-        Addr {
-            lo: self.b0,
-            hi: self.b1,
-        }
+        Addr::new(self.b0, self.b1)
     }
 }
 
@@ -160,9 +139,14 @@ impl ValueWords {
 
     pub const fn from_i64_imm(value: i64) -> Self {
         let v = value as u64;
-        let lo = Word::from_u32_imm(v as u32);
-        let hi = Word::from_u32_imm((v >> 32) as u32);
-        Self::two(lo, hi)
+        Self::two(
+            Word::from_u32_imm(v as u32),
+            Word::from_u32_imm((v >> 32) as u32),
+        )
+    }
+
+    fn words(self) -> impl Iterator<Item = Word> {
+        std::iter::once(self.lo).chain(self.hi)
     }
 }
 
@@ -178,14 +162,7 @@ impl Addr {
     }
 
     pub fn uses(self) -> Vec<Val8> {
-        let mut out = Vec::new();
-        if !self.lo.is_imm() {
-            out.push(self.lo);
-        }
-        if !self.hi.is_imm() {
-            out.push(self.hi);
-        }
-        out
+        vregs(&[self.lo, self.hi])
     }
 
     /// The address when both bytes are immediates.
@@ -329,11 +306,7 @@ impl BoolNary8 {
     }
 
     pub fn regs(self) -> Vec<Val8> {
-        self.as_slice()
-            .iter()
-            .copied()
-            .filter(|val| !val.is_imm())
-            .collect()
+        vregs(self.as_slice())
     }
 
     pub fn map_vals(self, mut f: impl FnMut(Val8) -> Val8) -> Self {
@@ -359,10 +332,21 @@ pub struct Inst8 {
     pub kind: Inst8Kind,
 }
 
-fn push_vreg(out: &mut Vec<Val8>, r: Val8) {
-    if !r.is_imm() {
-        out.push(r);
-    }
+fn vregs(vals: &[Val8]) -> Vec<Val8> {
+    vals.iter().copied().filter(|r| !r.is_imm()).collect()
+}
+
+fn vregs_from_words(words: impl Iterator<Item = Word>) -> Vec<Val8> {
+    words
+        .flat_map(Word::bytes)
+        .filter(|r| !r.is_imm())
+        .collect()
+}
+
+fn word_pair_uses(lhs: Word, rhs: Word, lane: u8) -> Vec<Val8> {
+    let mut out = lhs.uses_through_lane(lane);
+    out.extend(rhs.uses_through_lane(lane));
+    out
 }
 
 impl Inst8 {
@@ -380,44 +364,25 @@ impl Inst8 {
         match &self.kind {
             Inst8Kind::Getchar { .. }
             | Inst8Kind::RandomByte { .. }
-            | Inst8Kind::GlobalGetByte { .. } => {
-                vec![]
-            }
-            Inst8Kind::Copy(s) | Inst8Kind::BoolNot(s) | Inst8Kind::Putchar(s) => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *s);
-                out
-            }
-            Inst8Kind::PutcharIf { val, enable } => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *val);
-                push_vreg(&mut out, *enable);
-                out
-            }
-            Inst8Kind::Add32Byte { lhs, rhs, lane }
-            | Inst8Kind::Sub32Byte { lhs, rhs, lane }
-            | Inst8Kind::Mul32Byte { lhs, rhs, lane } => {
-                let mut out = lhs.uses_through_lane(*lane);
-                out.extend(rhs.uses_through_lane(*lane));
-                out
-            }
-            Inst8Kind::DivRem32ConstByte { lhs, .. } => lhs.uses_through_lane(3),
-            Inst8Kind::DivRem32Byte { lhs, rhs, .. } => {
-                let mut out = lhs.uses_through_lane(3);
-                out.extend(rhs.uses_through_lane(3));
-                out
-            }
-            Inst8Kind::Cmp32 { lhs, rhs, .. } => {
-                let mut out = lhs.uses_through_lane(3);
-                out.extend(rhs.uses_through_lane(3));
-                out
-            }
-            Inst8Kind::Sub32Borrow { lhs, rhs } => {
-                let mut out = lhs.uses_through_lane(3);
-                out.extend(rhs.uses_through_lane(3));
-                out
-            }
-            Inst8Kind::Sub(l, r)
+            | Inst8Kind::GlobalGetByte { .. }
+            | Inst8Kind::CsLoad { .. }
+            | Inst8Kind::CsStorePc { .. }
+            | Inst8Kind::CsLoadPc { .. }
+            | Inst8Kind::CsAlloc(_)
+            | Inst8Kind::CsFree(_)
+            | Inst8Kind::ExcFlagGet
+            | Inst8Kind::ExcTagGet { .. }
+            | Inst8Kind::ExcPayloadGet { .. } => vec![],
+            Inst8Kind::Copy(s)
+            | Inst8Kind::BoolNot(s)
+            | Inst8Kind::Putchar(s)
+            | Inst8Kind::GlobalSetByte { val: s, .. }
+            | Inst8Kind::CsStore { val: s, .. }
+            | Inst8Kind::ExcFlagSet { val: s }
+            | Inst8Kind::ExcTagSet { val: s, .. }
+            | Inst8Kind::ExcPayloadSet { val: s, .. } => vregs(&[*s]),
+            Inst8Kind::PutcharIf { val: l, enable: r }
+            | Inst8Kind::Sub(l, r)
             | Inst8Kind::MulLo(l, r)
             | Inst8Kind::MulHi(l, r)
             | Inst8Kind::And8(l, r)
@@ -426,51 +391,18 @@ impl Inst8 {
             | Inst8Kind::Eq(l, r)
             | Inst8Kind::Ne(l, r)
             | Inst8Kind::LtU(l, r)
-            | Inst8Kind::GeU(l, r) => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *l);
-                push_vreg(&mut out, *r);
-                out
-            }
+            | Inst8Kind::GeU(l, r) => vregs(&[*l, *r]),
+            Inst8Kind::Add32Byte { lhs, rhs, lane }
+            | Inst8Kind::Sub32Byte { lhs, rhs, lane }
+            | Inst8Kind::Mul32Byte { lhs, rhs, lane } => word_pair_uses(*lhs, *rhs, *lane),
+            Inst8Kind::DivRem32ConstByte { lhs, .. } => lhs.uses_through_lane(3),
+            Inst8Kind::DivRem32Byte { lhs, rhs, .. }
+            | Inst8Kind::Cmp32 { lhs, rhs, .. }
+            | Inst8Kind::Sub32Borrow { lhs, rhs } => word_pair_uses(*lhs, *rhs, 3),
             Inst8Kind::BoolAnd(op) | Inst8Kind::BoolOr(op) => op.regs(),
-            Inst8Kind::Sel(c, l, r) => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *l);
-                push_vreg(&mut out, *r);
-                push_vreg(&mut out, *c);
-                out
-            }
-            Inst8Kind::GlobalSetByte { val, .. } => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *val);
-                out
-            }
+            Inst8Kind::Sel(c, l, r) => vregs(&[*l, *r, *c]),
             Inst8Kind::LoadMem { addr, .. } | Inst8Kind::MemInc32 { addr, .. } => addr.uses(),
-            Inst8Kind::StoreMem { addr, val, .. } => {
-                let mut out = addr.uses();
-                push_vreg(&mut out, *val);
-                out
-            }
-            Inst8Kind::CsStore { val, .. } => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *val);
-                out
-            }
-            Inst8Kind::CsLoad { .. }
-            | Inst8Kind::CsStorePc { .. }
-            | Inst8Kind::CsLoadPc { .. }
-            | Inst8Kind::CsAlloc(_)
-            | Inst8Kind::CsFree(_) => vec![],
-            Inst8Kind::ExcFlagSet { val }
-            | Inst8Kind::ExcTagSet { val, .. }
-            | Inst8Kind::ExcPayloadSet { val, .. } => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *val);
-                out
-            }
-            Inst8Kind::ExcFlagGet
-            | Inst8Kind::ExcTagGet { .. }
-            | Inst8Kind::ExcPayloadGet { .. } => vec![],
+            Inst8Kind::StoreMem { addr, val, .. } => vregs(&[addr.lo, addr.hi, *val]),
         }
     }
     pub fn defs(&self) -> Vec<Val8> {
@@ -734,56 +666,23 @@ pub enum Terminator8 {
 impl Terminator8 {
     pub fn uses(&self) -> Vec<Val8> {
         match self {
-            Terminator8::Goto(_) => vec![],
-            Terminator8::Branch { cond, .. } => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *cond);
-                out
+            Self::Goto(_) | Self::Trap(_) => vec![],
+            Self::Branch { cond: r, .. } | Self::Switch { index: r, .. } => vregs(&[*r]),
+            Self::CallSetup { args, .. } => vregs_from_words(args.iter().copied()),
+            Self::Return { val } | Self::Exit { val } => {
+                val.map_or_else(Vec::new, |v| vregs_from_words(v.words()))
             }
-            Terminator8::Switch { index, .. } => {
-                let mut out = Vec::new();
-                push_vreg(&mut out, *index);
-                out
-            }
-            Terminator8::CallSetup { args, .. } => {
-                let mut out = Vec::new();
-                for w in args {
-                    for r in w.bytes() {
-                        push_vreg(&mut out, r);
-                    }
-                }
-                out
-            }
-            Terminator8::Return { val } | Terminator8::Exit { val } => {
-                if let Some(value) = val {
-                    let mut out = Vec::new();
-                    for r in value.lo.bytes() {
-                        push_vreg(&mut out, r);
-                    }
-                    if let Some(hi) = value.hi {
-                        for r in hi.bytes() {
-                            push_vreg(&mut out, r);
-                        }
-                    }
-                    out
-                } else {
-                    vec![]
-                }
-            }
-            Terminator8::Trap(_) => vec![],
         }
     }
 
     pub fn defs(&self) -> Vec<Val8> {
         match self {
-            Terminator8::CallSetup {
+            Self::CallSetup {
                 callee_arg_vregs, ..
             } => RET_I64
-                .lo
-                .bytes()
-                .into_iter()
-                .chain(RET_I64.hi.into_iter().flat_map(|w| w.bytes()))
-                .chain(callee_arg_vregs.iter().flat_map(|w| w.bytes()))
+                .words()
+                .chain(callee_arg_vregs.iter().copied())
+                .flat_map(Word::bytes)
                 .collect(),
             _ => vec![],
         }
@@ -791,19 +690,18 @@ impl Terminator8 {
 
     pub fn successors(&self) -> Vec<Pc> {
         match self {
-            Terminator8::Goto(pc) => vec![*pc],
-            Terminator8::Branch {
+            Self::Goto(pc) | Self::CallSetup { cont: pc, .. } => vec![*pc],
+            Self::Branch {
                 if_true, if_false, ..
             } => vec![*if_true, *if_false],
-            Terminator8::Switch {
+            Self::Switch {
                 targets, default, ..
-            } => {
-                let mut v: Vec<Pc> = targets.to_vec();
-                v.push(*default);
-                v
-            }
-            Terminator8::CallSetup { cont, .. } => vec![*cont],
-            Terminator8::Return { .. } | Terminator8::Exit { .. } | Terminator8::Trap(_) => vec![],
+            } => targets
+                .iter()
+                .copied()
+                .chain(std::iter::once(*default))
+                .collect(),
+            Self::Return { .. } | Self::Exit { .. } | Self::Trap(_) => vec![],
         }
     }
 }
