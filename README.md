@@ -1,39 +1,40 @@
 # wss
 
-wss is an _optimizing_ transpiler from WebAssembly to CSS, plus an HTML/CSS runtime.
+`wss` is an _optimizing_ WebAssembly-to-CSS transpiler and HTML/CSS runtime.
 
-The result runs entirely in pure HTML/CSS; optional JavaScript add-ons are available for quality-of-life features.
+Compiled programs can run in pure HTML and CSS, with optional JavaScript modes for faster clock stepping, arithmetic acceleration, and step-by-step debugging.
 
 ## Examples
 
-Several outputs are checked into [`examples/`](examples/) and mirrored online:
+Prebuilt outputs live in [`examples/`](examples/) and are mirrored online:
 
 - [Hanoi 4 (JS clock)](https://bucket.svc.moe/uploads/wss/hanoi4_js.html)
 - [Hanoi 4 (CSS clock)](https://bucket.svc.moe/uploads/wss/hanoi4_nojs.html)
 - [Horsle (JS debugger)](https://bucket.svc.moe/uploads/wss/horsle_js_step.html)
 - [RPG (JS clock)](https://bucket.svc.moe/uploads/wss/rpg_js.html)
 - [Game of Life (JS clock)](https://bucket.svc.moe/uploads/wss/life.html)
+- [Game of Life (CSS clock)](https://bucket.svc.moe/uploads/wss/life_nojs.html)
 - [MT19937 (JS clock)](https://bucket.svc.moe/uploads/wss/mt19937.html)
 - [Quine, WAT (JS clock)](https://bucket.svc.moe/uploads/wss/quine.html)
 - [Quine, Rust (JS clock)](https://bucket.svc.moe/uploads/wss/quine_rs.html)
-- [rand() (JS debugger)](https://bucket.svc.moe/uploads/wss/rand.html)
+- [`rand()` (JS debugger)](https://bucket.svc.moe/uploads/wss/rand.html)
 
 ## Prerequisites
 
-- Rust toolchain
-- A compiler that can emit WebAssembly, such as `clang`
-- A recent Chromium-based browser for running the generated HTML
+- A Rust toolchain
+- A compiler that targets WebAssembly, such as `clang`
+- A recent Chromium-based browser to run the generated HTML
 
 ## Usage
 
-1. Prepare your WebAssembly file:
+1. Compile a source file to WebAssembly:
 
 ```c
 // source.c
 extern int putchar(int c);
-extern int getchar();
+extern int getchar(void);
 
-int _start() {
+int _start(void) {
     putchar('H');
     putchar('e');
     putchar('l');
@@ -44,7 +45,7 @@ int _start() {
 }
 ```
 
-Use any WebAssembly-capable compiler. Export `_start` as the entry point and (optionally) import `putchar`, `getchar`, and `rand` for console I/O and randomness. For interactive programs, `int try_getchar(void)` is a non-blocking `getchar`: it returns the held key, or `-1` if none is held.
+Any compiler targeting WebAssembly works. Export `_start` as the entry point, and optionally import `putchar`, `getchar`, `try_getchar`, or `rand` for console I/O and random numbers. `try_getchar` (`int try_getchar(void)`) is a non-blocking variant of `getchar` that returns the currently held key, or `-1` when no key is pressed.
 
 ```sh
 clang \
@@ -66,80 +67,90 @@ clang \
   -o a.wasm source.c
 ```
 
-2. Run the transpiler:
+2. Transpile the WebAssembly module to HTML:
 
 ```sh
 cargo run --release -- a.wasm -o a.html
 ```
 
-Options:
+### CLI options
 
-- `-o, --output <PATH>`: output HTML path. Default: `a.html`
-- `--memory-bytes <N>`: runtime linear-memory cap in bytes. Default: `1024`
-- `--stack-slots <N>`: runtime callstack cap in 16-bit slots. Default: `256`
-- `--js-clock`: enable JS-based clock stepping. This is the default.
-- `--no-js-clock`: disable JS-based clock stepping.
-- `--js-coprocessor`: enable the JS coprocessor for `div`/`rem` and bitwise builtins. Conflicts with `--no-js-clock`.
-- `--js-clock-debugger`: enable the JS debugger popup. Conflicts with `--no-js-clock`.
-- `--no-visualizers`: omit the memory and callstack visualizers from the emitted runtime.
-- `--no-indicators`: drop the PC / SP / G0 indicator panel.
-- `--no-memory-trap`: omit the linear-memory bounds check. OOB reads return 0; OOB writes are dropped.
-- `--no-callstack-trap`: omit the callstack-overflow bounds check. OOB reads return 0; OOB writes are dropped.
-- `--max-phys-regs <N>`: register-allocation cap, including reserved `r0`-`r3`. Default: `256`
-- `--no-embed-compile-command`: skip the leading `<!-- compile command: … -->` and `<!-- seeds: … -->` header comments.
+- `-o, --output <PATH>`: Output HTML path (default: `a.html`).
+- `--memory-bytes <N>`: Linear-memory limit in bytes (default: `1024`).
+- `--stack-slots <N>`: Call-stack capacity in 16-bit slots (default: `256`).
+- `--js-clock`: Drive clock ticks from JavaScript (enabled by default).
+- `--no-js-clock`: Drive clock ticks in pure CSS without JavaScript.
+- `--js-coprocessor`: Offload 32-bit `div`/`rem` and bitwise builtins to JavaScript. Conflicts with `--no-js-clock`.
+- `--js-clock-debugger`: Include the JavaScript debugger popup with speed and single-step controls. Conflicts with `--no-js-clock`.
+- `--no-visualizers`: Omit the linear-memory and call-stack visualizers.
+- `--no-indicators`: Omit the PC / SP / G0 status panel.
+- `--no-memory-trap`: Skip linear-memory bounds checks. Out-of-bounds reads return `0` and out-of-bounds writes are ignored.
+- `--no-callstack-trap`: Skip call-stack overflow checks. Out-of-bounds reads return `0` and out-of-bounds writes are ignored.
+- `--max-phys-regs <N>`: Maximum physical registers after register allocation, including reserved `r0`-`r3` (default: `256`).
+- `--no-embed-compile-command`: Omit the `<!-- compile command: ... -->` and `<!-- seeds: ... -->` header comments from the generated HTML.
+- `--dump-ast`, `--dump-ir`, `--dump-ir8`, `--dump-ir8-opt`, `--dump-program`, `--dump-all`: Print intermediate compiler stages to stdout.
 
 ### Obfuscation passes
 
-Optional post-pipeline rewrites. All conflict with `--js-clock-debugger`. Seeded flags take a bare form (random seed) or `--flag=<SEED>` (reproducible); resolved seeds are echoed in a `<!-- seeds: … -->` header when `--no-embed-compile-command` is not set.
+Optional post-scheduling and post-emission rewrites. Every pass below conflicts with `--js-clock-debugger`. Seeded flags accept either a bare flag (random seed) or `--flag=<SEED>` for reproducible builds; active seeds are recorded in a `<!-- seeds: ... -->` comment unless `--no-embed-compile-command` is set.
 
-PC relabelling (mutually exclusive):
+Program-counter relabeling (mutually exclusive):
 
-- `--randomize-pc[=SEED]`: shuffle PC labels and renumber 1..N.
-- `--sparse-pc[=SEED]`: sample PC labels uniformly from the 16-bit space; also hides cycle count.
+- `--randomize-pc[=SEED]`: Shuffle PC labels across `1..=N`.
+- `--sparse-pc[=SEED]`: Sample PC labels uniformly from the 16-bit space, hiding the total cycle count.
 
-CSS rewrites:
+CSS and script rewrites:
 
-- `--minify-vars[=SEED]`: rename custom properties to shortest idents; sort decls (shuffle `@property` bodies); strip comments; flatten `<style>` whitespace.
-- `--split-pc[=SEED]`: split PC-keyed `if()` chains via `--__{N}` helpers.
-- `--shuffle-arms[=SEED]`: permute mutually exclusive `if()` arms (LUTs).
-- `--shuffle-ops[=SEED]`: reorder commutative operands (`Sum`, `Product`, `min`/`max`/`hypot`, `or` chains).
-- `--shuffle-at-rules[=SEED]`: permute `@property` / `@function` positions.
-- `--decoy-fallbacks[=SEED]`: add dead integer fallbacks to `var()` reads of `@property`-registered names.
-- `--decoy-arms[=SEED]`: inject unreachable arms into `<integer>`-returning LUT `@function`s.
-- `--minify-js`: strip comments and collapse whitespace inside `<script>`.
+- `--minify-vars[=SEED]`: Rename custom properties to minimal identifiers, sort declarations, shuffle `@property` descriptors, strip comments, and collapse `<style>` whitespace.
+- `--split-pc[=SEED]`: Split PC-keyed `if()` chains across `--__{N}` helper properties.
+- `--shuffle-arms[=SEED]`: Reorder mutually exclusive `if()` branches in lookup tables.
+- `--shuffle-ops[=SEED]`: Reorder operands in commutative CSS expressions (`Sum`, `Product`, `min`/`max`/`hypot`, and `or` chains).
+- `--shuffle-at-rules[=SEED]`: Reorder `@property` and `@function` rules.
+- `--decoy-fallbacks[=SEED]`: Add unreachable integer fallbacks to `var()` reads of registered `@property` custom properties.
+- `--decoy-arms[=SEED]`: Insert unreachable branches into `<integer>` lookup-table `@function` definitions.
+- `--minify-js`: Strip comments and collapse whitespace inside `<script>` blocks.
 
 ## Testing
 
-- The blackbox runner rebuilds `target/release/wss` before running when `WSS_BIN` is unset, so the suite uses the current source tree by default.
-- With no per-case override, blackbox cases default to JS clock enabled to match the CLI default. Cases can still opt out with `"js_clock": false`.
+Run the unit tests:
 
-## What is supported
+```sh
+cargo test
+```
 
-- **i32 arithmetic** — add, sub, mul, div, rem, and, or, xor, shl, shr, rotl, rotr, clz, ctz, popcnt, eqz
-- **i32 comparisons** — eq, ne, lt, gt, le, ge (signed and unsigned)
-- **i32 memory** — load and store with 8-, 16-, and 32-bit widths (signed and unsigned loads)
-- **Bulk memory** — `memory.fill` and `memory.copy` lowered to loops
-- **Control flow** — block, loop, if/else, br, br_if, br_table, return, unreachable
-- **Function calls with TCO** — call, call_indirect, return_call, return_call_indirect
-- **Locals and globals** — get, set, tee
-- **Select** — typed and untyped select
-- **rand()** — randomeness extracted from CSS keyframe animations
-- **Exception handling** — `try`, `catch`, `catch_all`, `delegate`, `throw`, `rethrow` on exception tags with either no payload or a single `i32` payload. Doesn't support: multi-value or non-`i32` tag payloads, `try_table`, `throw_ref`, `delegate` depth > `0`, `rethrow` depth > `0`, and `rethrow` from `catch_all`.
+Run the end-to-end blackbox suite (requires `clang`, `wat2wasm`, and Chrome/Chromium, or `WSS_CHROME` set to the browser binary):
 
-## What is under development
+```sh
+cargo run --release --manifest-path tests/blackbox-runner/Cargo.toml --
+```
 
-- Full i64 integer support
-- Some exception-handling features
+When `WSS_BIN` is unset, the blackbox runner rebuilds `target/release/wss` automatically so tests always exercise the current source tree. Test cases run with the JS clock enabled by default unless a case sets `"js_clock": false`.
 
-## What will not be supported
+## Supported features
 
-- **Floats** — f32/f64 and all float ops
-- **SIMD** — v128 and vector ops
-- **Atomics** — all atomic load/store/rmw
-- **memory.grow** — impossible to implement without JS
-- **GC** - No
-- **Threads** - No
+- **`i32` arithmetic**: `add`, `sub`, `mul`, `div`, `rem`, `and`, `or`, `xor`, `shl`, `shr`, `rotl`, `rotr`, `clz`, `ctz`, `popcnt`, and `eqz`
+- **`i32` comparisons**: signed and unsigned `eq`, `ne`, `lt`, `gt`, `le`, and `ge`
+- **Partial `i64` integers**: constants, 8/16/32/64-bit loads and stores, locals, globals, function parameters and returns, `add`, `sub`, `and`, `or`, `xor`, `eqz`, `eq`, `ne`, unsigned comparisons, `i32.wrap_i64`, and sign/zero extensions
+- **Linear memory**: 8-, 16-, 32-, and 64-bit loads and stores (signed and unsigned), plus `memory.fill` and `memory.copy` lowered to loops
+- **Control flow**: `block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`, `return`, and `unreachable`
+- **Calls and tail calls**: `call`, `call_indirect`, `return_call`, and `return_call_indirect`
+- **Locals, globals, and `select`**: `local.get`, `local.set`, `local.tee`, `global.get`, `global.set`, and typed or untyped `select`
+- **`rand()`**: pseudo-random 32-bit values mixed from coprime CSS keyframe animations
+- **Exception handling**: legacy `try`, `catch`, `catch_all`, `delegate`, `throw`, and `rethrow` on tags with no payload or a single `i32` payload (`try_table`, `throw_ref`, non-zero `delegate`/`rethrow` depths, `rethrow` inside `catch_all`, and multi-value or non-`i32` payloads are not supported)
+
+## In progress
+
+- Remaining `i64` arithmetic, shifts, bit-counting operations, and signed comparisons
+- Broader exception-handling support
+
+## Out of scope
+
+- **Floating-point (`f32` / `f64`)**
+- **SIMD (`v128`)**
+- **Threads and atomics**
+- **Wasm GC**
+- **`memory.grow`**: CSS custom properties must be declared statically, so linear memory cannot grow at runtime without JavaScript
 
 ## Credits
 
-This project is inspired by [x86CSS](https://lyra.horse/x86css/).
+This project was inspired by [x86CSS](https://lyra.horse/x86css/).
