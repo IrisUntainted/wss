@@ -44,6 +44,7 @@ extern unsigned int rom_read(unsigned int word_idx);
 #define REG_DS 11
 #define REG_ZERO 12
 #define REG_SCRATCH 13
+#define REG_IP 14
 
 // 8-bit register decodes
 #define REG_AL 0
@@ -265,6 +266,7 @@ int _start(void) {
     for (;;) {
         u32 pc_phys = (cs_base + reg_ip) & 0xFFFFFu;
         if (pc_phys == 0) break;
+        regs16[REG_IP] = reg_ip;
         // Fast-path PC mapping: 100% of DOS (<0x30000) and BIOS (0xF0000..0xF1FFF) skip page_base[] RAM load!
         u32 pc_mapped = (pc_phys < 0x30000u) ? pc_phys : (0x33000u + (pc_phys & 0x1FFFu));
         u8 *opcode_stream = mem + pc_mapped;
