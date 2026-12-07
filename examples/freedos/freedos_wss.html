@@ -1,4 +1,4 @@
-<!-- compile command: ./target/release/wss examples/freedos/8086tiny_wss.wasm --rom examples/freedos/rom.bin --memory-bytes 262144 --js-memory --fast-pc --no-indicators -o examples/freedos/freedos_wss.html -->
+<!-- compile command: ./target/release/wss examples/freedos/8086tiny_wss.wasm --rom examples/freedos/rom.bin --memory-bytes 262144 --js-memory --js-x86-regs 217088 --fast-pc --no-indicators -o examples/freedos/freedos_wss.html -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -28,9 +28,20 @@
 .shift-label:hover:active { background:#ddd;}
 .shift-state:checked~.row .shift-label { background:#c8c8c8;border-color:#aaa;box-shadow:inset 0 2px 4px rgba(0,0,0,0.2);}
 .unsupported { --support:--support-test();display:if(style(--support:2):none;else:flex);position:fixed;inset:0;z-index:100;align-items:center;justify-content:center;background:rgba(0,0,0,0.85);color:#fff;padding:2rem;text-align:center;font-size:1rem;line-height:1.5;}
-.js-memvis-frame { width:min(980px,calc(100vw - 24px));box-sizing:border-box;overflow:auto;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,0.05);outline:1px solid #ddd;margin:12px auto 0;background:#fff;padding:6px;display:flex;flex-direction:column;align-items:center;gap:4px;}
+.js-memvis-frame { width:min(980px,calc(100vw - 24px));box-sizing:border-box;overflow:auto;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,0.05);outline:1px solid #ddd;margin:0 auto;background:#fff;padding:6px;display:flex;flex-direction:column;align-items:center;gap:4px;}
 .js-memvis-meta { width:100%;display:flex;justify-content:space-between;font-size:0.72rem;color:#666;font-variant-numeric:tabular-nums;}
 .js-memvis { display:block;width:100%;max-width:1024px;height:auto;image-rendering:pixelated;background:#000;border-radius:4px;}
+.x86-regvis-frame { width:min(980px,calc(100vw - 24px));box-sizing:border-box;border-radius:8px;box-shadow:0 2px 4px rgba(0,0,0,0.05);outline:1px solid #ddd;margin:0 auto;background:#fff;padding:8px 10px;display:flex;flex-direction:column;gap:6px;}
+.x86-regvis-head { width:100%;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;font-size:0.72rem;color:#666;}
+.x86-flags { display:flex;gap:4px;flex-wrap:wrap;}
+.x86-flag { padding:1px 5px;border-radius:4px;border:1px solid #e2e2e2;background:#f7f7f7;color:#aaa;font-size:0.66rem;font-weight:700;letter-spacing:0.03em;}
+.x86-flag.on { background:#1e293b;border-color:#1e293b;color:#f8fafc;}
+.x86-regs-grid { display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;}
+@media (max-width:640px) { .x86-regs-grid { grid-template-columns:repeat(3,minmax(0,1fr));} }
+.x86-reg { display:flex;align-items:baseline;justify-content:space-between;gap:6px;padding:4px 8px;border-radius:6px;border:1px solid #e5e5e5;background:#fafafa;transition:background 120ms ease,border-color 120ms ease;}
+.x86-reg.changed { background:#eef6ff;border-color:#93c5fd;}
+.x86-reg .k { color:#666;font-size:0.68rem;font-weight:700;letter-spacing:0.04em;}
+.x86-reg .v { color:#111;font-size:0.78rem;font-weight:600;font-variant-numeric:tabular-nums;}
 .input-hint { position:absolute;top:-9px;left:-9px;margin:0;padding:2px 5px;border-radius:999px;border:1px solid #ddd;background:rgba(248,248,248);color:#666;font-size:0.64rem;font-weight:600;line-height:1.2;letter-spacing:0.01em;opacity:0;transform:translateY(-2px);transition:opacity 120ms ease,transform 120ms ease;pointer-events:none;z-index:2;box-shadow:0 0 0 2px #fff;}
 .input-hint::before { content:"i";}
 @container style(--wait_input:1) { .input-hint { opacity:0.92;transform:translateY(0);} }
@@ -1369,10 +1380,6 @@ Please try an up-to-date Chromium-based browser.
 <div class="screen"></div>
 </div>
 </div>
-<div class="js-memvis-frame">
-    <div class="js-memvis-meta"><span>Linear Memory</span><span class="js-memvis-stats">0 cyc</span></div>
-    <canvas class="js-memvis"></canvas>
-</div>
 <div class="kb">
     <input type="checkbox" id="shift-toggle" class="shift-state">
     <div class="input-hint" aria-live="polite"></div>
@@ -1381,6 +1388,40 @@ Please try an up-to-date Chromium-based browser.
     <div class="row"><button class="key dual" data-key="97"><span class="char">a</span><span class="shift-char">A</span></button><button class="key dual" data-key="115"><span class="char">s</span><span class="shift-char">S</span></button><button class="key dual" data-key="100"><span class="char">d</span><span class="shift-char">D</span></button><button class="key dual" data-key="102"><span class="char">f</span><span class="shift-char">F</span></button><button class="key dual" data-key="103"><span class="char">g</span><span class="shift-char">G</span></button><button class="key dual" data-key="104"><span class="char">h</span><span class="shift-char">H</span></button><button class="key dual" data-key="106"><span class="char">j</span><span class="shift-char">J</span></button><button class="key dual" data-key="107"><span class="char">k</span><span class="shift-char">K</span></button><button class="key dual" data-key="108"><span class="char">l</span><span class="shift-char">L</span></button><button class="key dual" data-key="59"><span class="char">;</span><span class="shift-char">:</span></button><button class="key dual" data-key="39"><span class="char">'</span><span class="shift-char">"</span></button><button class="key wide" data-key="10">Enter</button></div>
     <div class="row"><label for="shift-toggle" class="shift-label">Shift</label><button class="key dual" data-key="122"><span class="char">z</span><span class="shift-char">Z</span></button><button class="key dual" data-key="120"><span class="char">x</span><span class="shift-char">X</span></button><button class="key dual" data-key="99"><span class="char">c</span><span class="shift-char">C</span></button><button class="key dual" data-key="118"><span class="char">v</span><span class="shift-char">V</span></button><button class="key dual" data-key="98"><span class="char">b</span><span class="shift-char">B</span></button><button class="key dual" data-key="110"><span class="char">n</span><span class="shift-char">N</span></button><button class="key dual" data-key="109"><span class="char">m</span><span class="shift-char">M</span></button><button class="key dual" data-key="44"><span class="char">,</span><span class="shift-char">&lt;</span></button><button class="key dual" data-key="46"><span class="char">.</span><span class="shift-char">&gt;</span></button><button class="key dual" data-key="47"><span class="char">/</span><span class="shift-char">?</span></button></div>
     <div class="row"><button class="key space" data-key="32">Space</button></div>
+</div>
+<div class="x86-regvis-frame" aria-live="off">
+    <div class="x86-regvis-head">
+        <span>x86 Registers (8086)</span>
+        <div class="x86-flags">
+            <span class="x86-flag" data-x86-flag="40">CF</span>
+            <span class="x86-flag" data-x86-flag="41">PF</span>
+            <span class="x86-flag" data-x86-flag="42">AF</span>
+            <span class="x86-flag" data-x86-flag="43">ZF</span>
+            <span class="x86-flag" data-x86-flag="44">SF</span>
+            <span class="x86-flag" data-x86-flag="45">TF</span>
+            <span class="x86-flag" data-x86-flag="46">IF</span>
+            <span class="x86-flag" data-x86-flag="47">DF</span>
+            <span class="x86-flag" data-x86-flag="48">OF</span>
+        </div>
+    </div>
+    <div class="x86-regs-grid">
+        <div class="x86-reg" data-x86-reg="0"><span class="k">AX</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="3"><span class="k">BX</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="1"><span class="k">CX</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="2"><span class="k">DX</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="4"><span class="k">SP</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="5"><span class="k">BP</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="6"><span class="k">SI</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="7"><span class="k">DI</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="9"><span class="k">CS</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="11"><span class="k">DS</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="8"><span class="k">ES</span><span class="v">0000</span></div>
+        <div class="x86-reg" data-x86-reg="10"><span class="k">SS</span><span class="v">0000</span></div>
+    </div>
+</div>
+<div class="js-memvis-frame">
+    <div class="js-memvis-meta"><span>Linear Memory</span><span class="js-memvis-stats">0 cyc</span></div>
+    <canvas class="js-memvis"></canvas>
 </div>
 <script>
 (() => {
@@ -1536,6 +1577,42 @@ Please try an up-to-date Chromium-based browser.
         }
     }
 
+    const x86RegsAddr = 217088;
+    const x86RegEls = Array.from(document.querySelectorAll(".x86-reg[data-x86-reg]")).map((el) => ({
+        el,
+        valEl: el.querySelector(".v"),
+        idx: Number.parseInt(el.getAttribute("data-x86-reg"), 10),
+        prev: -1,
+    }));
+    const x86FlagEls = Array.from(document.querySelectorAll(".x86-flag[data-x86-flag]")).map((el) => ({
+        el,
+        off: Number.parseInt(el.getAttribute("data-x86-flag"), 10),
+        prev: -1,
+    }));
+
+    function renderX86RegsVisualizer() {
+        if (x86RegsAddr + 49 > jsMem.length) return;
+        for (let i = 0; i < x86RegEls.length; i++) {
+            const r = x86RegEls[i];
+            const a = x86RegsAddr + r.idx * 2;
+            const v = jsMem[a] | (jsMem[a + 1] << 8);
+            const changed = r.prev !== -1 && v !== r.prev;
+            if (v !== r.prev) {
+                r.valEl.textContent = v.toString(16).toUpperCase().padStart(4, "0");
+                r.prev = v;
+            }
+            r.el.classList.toggle("changed", changed);
+        }
+        for (let i = 0; i < x86FlagEls.length; i++) {
+            const f = x86FlagEls[i];
+            const on = jsMem[x86RegsAddr + f.off] ? 1 : 0;
+            if (on !== f.prev) {
+                f.el.classList.toggle("on", on === 1);
+                f.prev = on;
+            }
+        }
+    }
+
     function serviceJsMemoryLoads(style) {
         const n = readIntStyle(style, "--jml_n", 0);
         for (let s = 0; s < n; s++) {
@@ -1681,6 +1758,7 @@ Please try an up-to-date Chromium-based browser.
         } while (batchCount < MAX_BATCH);
 
         renderJsMemVisualizer(pc);
+        renderX86RegsVisualizer();
 
         if (followScreenBottom) {
             scrollScreenToBottom();

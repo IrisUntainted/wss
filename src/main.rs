@@ -111,9 +111,12 @@ cli! {
     flag js_memory (long = "js-memory", conflicts_with = "no_js_clock");
     /// Use O(1) `#pN` ID-based PC dispatch and sparse register write-ports.
     flag fast_pc (long = "fast-pc", conflicts_with_all = ["no_js_clock", "js_clock_debugger", "split_pc"]);
-    /// Optional binary ROM image served via the pure-CSS `rom_read(word_idx)` LUT.
+    /// Optional binary ROM image served via `rom_read(word_idx)`.
     #[arg(long = "rom")]
     rom: Option<PathBuf>;
+    /// Optional linear-memory byte address of 8086tiny `regs16`/`regs8` for the live x86 registers visualizer (requires `--js-memory`).
+    #[arg(long = "js-x86-regs", requires = "js_memory")]
+    js_x86_regs: Option<u32>;
     /// Enable JS clock debugger popup with speed controls and step execution.
     flag js_clock_debugger (long = "js-clock-debugger", conflicts_with = "no_js_clock");
     /// Permute the program counter labels assigned by the scheduler.
@@ -207,6 +210,7 @@ fn main() -> Result<()> {
         !args.no_indicators,
     )?
     .with_js_memory(args.js_memory)?
+    .with_js_x86_regs_addr(args.js_x86_regs)?
     .with_fast_pc(fast_pc)?;
     let emit_config = if let Some(rom_path) = &args.rom {
         let rom_bytes = std::fs::read(rom_path)

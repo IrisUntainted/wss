@@ -36,6 +36,7 @@ const MLOAD_READ_PLACEHOLDER: &str = "/*__WSS_MLOAD_READ__*/";
 const JS_MEM_SIZE_PLACEHOLDER: &str = "/*__WSS_JS_MEM_SIZE__*/";
 const JS_MEM_INIT_B64_PLACEHOLDER: &str = "/*__WSS_JS_MEM_INIT_B64__*/";
 const JS_ROM_B64_PLACEHOLDER: &str = "/*__WSS_JS_ROM_B64__*/";
+const JS_X86_REGS_ADDR_PLACEHOLDER: &str = "/*__WSS_JS_X86_REGS_ADDR__*/";
 const PC_RULES_PLACEHOLDER: &str = "/*__WSS_PC_RULES__*/";
 const TERMINAL_ID_PLACEHOLDER: &str = "/*__WSS_TERMINAL_ID__*/";
 const ENTRY_PC_PLACEHOLDER: &str = "/*__WSS_ENTRY_PC__*/";
@@ -57,6 +58,7 @@ pub struct EmitConfig {
     js_clock: bool,
     js_coprocessor: bool,
     js_memory: bool,
+    js_x86_regs_addr: Option<u32>,
     fast_pc: bool,
     js_clock_debugger: bool,
     visualizers: bool,
@@ -118,6 +120,7 @@ impl EmitConfig {
             js_clock,
             js_coprocessor,
             js_memory: false,
+            js_x86_regs_addr: None,
             fast_pc: false,
             js_clock_debugger,
             visualizers,
@@ -131,6 +134,11 @@ impl EmitConfig {
 
     pub fn with_js_memory(mut self, js_memory: bool) -> anyhow::Result<Self> {
         self.js_memory = js_memory;
+        self.validate()
+    }
+
+    pub fn with_js_x86_regs_addr(mut self, addr: Option<u32>) -> anyhow::Result<Self> {
+        self.js_x86_regs_addr = addr;
         self.validate()
     }
 
@@ -160,6 +168,10 @@ impl EmitConfig {
         anyhow::ensure!(
             !self.js_memory || self.js_clock,
             "js memory requires js clock stepping to be enabled"
+        );
+        anyhow::ensure!(
+            self.js_x86_regs_addr.is_none() || self.js_memory,
+            "js x86 registers visualizer requires js memory to be enabled"
         );
         anyhow::ensure!(
             !self.fast_pc || self.js_clock,
@@ -309,6 +321,7 @@ struct Emitter<'a> {
     js_coprocessor: bool,
     js_memory: bool,
     js_mem_visualizer: bool,
+    js_x86_regs_addr: Option<u32>,
     fast_pc: bool,
     js_clock_debugger: bool,
     mem_trap: bool,
@@ -506,6 +519,9 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
         .map(|c| c.pc.index().to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let js_x86_regs_addr_str = emitter
+        .js_x86_regs_addr
+        .map_or_else(|| "0".to_string(), |a| a.to_string());
     let mut html = BASE_HTML.to_string();
     for (ph, rep) in [
         (PROPS_PLACEHOLDER, props_css.as_str()),
@@ -522,6 +538,7 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
         (JS_MEM_SIZE_PLACEHOLDER, &js_mem_size),
         (JS_MEM_INIT_B64_PLACEHOLDER, &js_mem_init_b64),
         (JS_ROM_B64_PLACEHOLDER, &js_rom_b64),
+        (JS_X86_REGS_ADDR_PLACEHOLDER, &js_x86_regs_addr_str),
     ] {
         html = render(&html, ph, rep)?;
     }
@@ -834,6 +851,11 @@ impl<'a> Emitter<'a> {
             js_coprocessor: config.js_coprocessor(),
             js_memory,
             js_mem_visualizer: config.visualizers() && js_memory,
+            js_x86_regs_addr: if config.visualizers() && js_memory {
+                config.js_x86_regs_addr
+            } else {
+                None
+            },
             fast_pc,
             js_clock_debugger: config.js_clock_debugger(),
             mem_trap: config.mem_trap(),
@@ -1461,6 +1483,21 @@ impl<'a> Emitter<'a> {
             (self.js_mem_visualizer, false, "JS_MEM_VIS_CSS"),
             (self.js_mem_visualizer, true, "JS_MEM_VIS_HTML"),
             (self.js_mem_visualizer, false, "JS_MEM_VIS_RUNTIME"),
+            (
+                self.js_x86_regs_addr.is_some(),
+                false,
+                "JS_X86_REGS_VIS_CSS",
+            ),
+            (
+                self.js_x86_regs_addr.is_some(),
+                true,
+                "JS_X86_REGS_VIS_HTML",
+            ),
+            (
+                self.js_x86_regs_addr.is_some(),
+                false,
+                "JS_X86_REGS_VIS_RUNTIME",
+            ),
             (!self.fast_pc, false, "CONTAINER_CLK_CSS"),
             (self.fast_pc, false, "FAST_PC_CSS"),
             (!self.fast_pc, false, "CONTAINER_CLK_RUNTIME"),
