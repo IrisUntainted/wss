@@ -1,11 +1,11 @@
-<!-- compile command: wss /tmp/examples/quine.wasm -o quine.html --memory-bytes 768 --stack-slots 64 -->
+<!-- compile command: ./target/release/wss /tmp/examples/quine.wasm -o examples/quine.html --memory-bytes 768 --stack-slots 64 -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Program</title>
-<style> body { margin:0;background:#f5f5f5;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;align-items:center;justify-content:center;min-height:100vh;}
+<style> body { margin:0;background:#f5f5f5;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;min-height:100vh;}
 .terminal { display:flex;flex-direction:column;gap:12px;width:min(980px,calc(100vw - 24px));}
 .screen { background:#fff;color:#222;font-size:clamp(0.85rem,2vw,1.05rem);line-height:1.35;padding:1rem;border-radius:8px;border:1px solid #ddd;box-shadow:0 2px 4px rgba(0,0,0,0.05);height:15lh;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;}
 .screen::before { content:"";display:block;flex:1 0 auto;}
@@ -27,20 +27,16 @@
 @property --clk { syntax:"<integer>";initial-value:0;inherits:true;}
 @property --fb { syntax:"<content-list>";initial-value:"";inherits:true;}
 @property --ra { syntax:"<content-list>";initial-value:"0x00000000";inherits:true;}
-@property --pc { syntax:"<integer>";initial-value:2000;inherits:true;}
+@property --pc { syntax:"<integer>";initial-value:8;inherits:true;}
 @property --wait_input { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --r0 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r1 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r2 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r3 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r4 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r5 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r6 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r7 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --r8 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r9 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r10 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r11 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r12 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r13 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r14 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r15 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --r16 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r17 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r18 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r19 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r20 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r21 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r22 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r23 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --r24 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r25 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r26 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r27 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r28 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r29 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r30 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r31 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --r32 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r33 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r34 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r35 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r36 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r37 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r38 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r39 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --r40 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r41 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r42 { syntax:"<integer>";initial-value:0;inherits:true;}@property --r43 { syntax:"<integer>";initial-value:0;inherits:true;}
+@property --r0 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r1 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r2 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r3 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r4 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r5 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r6 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r7 { syntax:"<integer>";initial-value:0;inherits:false;}
+@property --r8 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r9 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r10 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r11 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r12 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r13 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r14 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r15 { syntax:"<integer>";initial-value:0;inherits:false;}
+@property --r16 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r17 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r18 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r19 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r20 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r21 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r22 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r23 { syntax:"<integer>";initial-value:0;inherits:false;}
+@property --r24 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r25 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r26 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r27 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r28 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r29 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r30 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r31 { syntax:"<integer>";initial-value:0;inherits:false;}
+@property --r32 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r33 { syntax:"<integer>";initial-value:0;inherits:false;}@property --r34 { syntax:"<integer>";initial-value:0;inherits:false;}
 @property --cs_sp { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --cswdp0 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --cswdp_any { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --ctl0 { syntax:"<integer>";initial-value:-1;inherits:true;}@property --cth0 { syntax:"<integer>";initial-value:-1;inherits:true;}@property --cvl0 { syntax:"<integer>";initial-value:0;inherits:true;}@property --cvh0 { syntax:"<integer>";initial-value:0;inherits:true;}@property --ctp0 { syntax:"<integer>";initial-value:-1;inherits:true;}
-@property --pcg0 { syntax:"<integer>";initial-value:0;inherits:true;}
-@property --pcg1 { syntax:"<integer>";initial-value:0;inherits:true;}
+@property --cswdp_any { syntax:"<integer>";initial-value:0;inherits:false;}
+@property --ctl0 { syntax:"<integer>";initial-value:-1;inherits:true;}@property --cth0 { syntax:"<integer>";initial-value:-1;inherits:true;}@property --cvl0 { syntax:"<integer>";initial-value:0;inherits:false;}@property --cvh0 { syntax:"<integer>";initial-value:0;inherits:false;}@property --ctp0 { syntax:"<integer>";initial-value:-1;inherits:true;}
 .clk {
 animation:anim-play 1024ms steps(4,jump-end) infinite;
 --clk:0;
@@ -48,6 +44,7 @@ width:100%;
 display:flex;
 flex-direction:column;
 align-items:center;
+gap:12px;
 }
 @keyframes anim-play {
 0% { --clk:0;}
@@ -60,118 +57,48 @@ animation:store 1ms infinite,execute 1ms infinite;
 animation-play-state:paused,paused;
 @container style(--clk:1) { animation-play-state:running,paused;}
 @container style(--clk:3) { animation-play-state:paused,running;}
---_1pc:var(--_2pc,2000);
---_1r4:var(--_2r4,0);--_1r5:var(--_2r5,0);--_1r6:var(--_2r6,0);--_1r7:var(--_2r7,0);
---_1r8:var(--_2r8,0);--_1r9:var(--_2r9,0);--_1r10:var(--_2r10,0);--_1r11:var(--_2r11,0);--_1r12:var(--_2r12,0);--_1r13:var(--_2r13,0);--_1r16:var(--_2r16,0);--_1r17:var(--_2r17,0);--_1r20:var(--_2r20,0);--_1r21:var(--_2r21,0);--_1r22:var(--_2r22,0);--_1r23:var(--_2r23,0);
---_1r24:var(--_2r24,0);--_1r26:var(--_2r26,0);--_1r27:var(--_2r27,0);--_1r28:var(--_2r28,0);--_1r29:var(--_2r29,0);--_1r30:var(--_2r30,0);--_1r31:var(--_2r31,0);
---_1r32:var(--_2r32,0);--_1r33:var(--_2r33,0);--_1r34:var(--_2r34,0);--_1r35:var(--_2r35,0);--_1r36:var(--_2r36,0);--_1r37:var(--_2r37,0);--_1r38:var(--_2r38,0);--_1r39:var(--_2r39,0);
---_1r40:var(--_2r40,0);--_1r41:var(--_2r41,0);--_1r42:var(--_2r42,0);--_1r43:var(--_2r43,0);
+--_1pc:var(--_2pc,8);
+--_1r8:var(--_2r8,0);--_1r9:var(--_2r9,0);--_1r12:var(--_2r12,0);--_1r13:var(--_2r13,0);--_1r16:var(--_2r16,0);--_1r17:var(--_2r17,0);--_1r18:var(--_2r18,0);--_1r19:var(--_2r19,0);--_1r20:var(--_2r20,0);--_1r21:var(--_2r21,0);--_1r22:var(--_2r22,0);--_1r23:var(--_2r23,0);
+--_1r24:var(--_2r24,0);--_1r25:var(--_2r25,0);--_1r26:var(--_2r26,0);--_1r27:var(--_2r27,0);--_1r28:var(--_2r28,0);--_1r29:var(--_2r29,0);--_1r30:var(--_2r30,0);--_1r31:var(--_2r31,0);
+--_1r32:var(--_2r32,0);--_1r33:var(--_2r33,0);--_1r34:var(--_2r34,0);
 --_1cs_sp:var(--_2cs_sp,0);
 --_1fb:var(--_2fb,"");
---mri0:if(style(--_1pc:1000):var(--mb0);else:0);
---mri1:if(style(--_1pc:1000):calc(var(--mb0) + 1);else:0);
---mri2:if(style(--_1pc:1000):calc(var(--mb0) + 2);else:0);
---mri3:if(style(--_1pc:1000):calc(var(--mb0) + 3);else:0);
---mro0:if(style(--_1pc:1000):--lt(var(--_1r9),3);else:0);
---mro1:if(style(--_1pc:1000):--lt(var(--mb0),767);else:0);
---mro2:if(style(--_1pc:1000):--lt(var(--mb0),766);else:0);
---mro3:if(style(--_1pc:1000):--lt(var(--mb0),765);else:0);
---mb0:if(style(--_1pc:1000):calc(var(--_1r8) + var(--_1r9)*256);else:0);
---csi0:if(style(--pcg0:1):var(--_1cs_sp);else:0);
---cso0:if(style(--pcg0:1):--lt(var(--_1cs_sp),1);else:0);
---cth0:if(style(--pcg0:1):calc(--lt(var(--_1cs_sp),1)*(var(--_1cs_sp) + 1) - 1);else:-1);
---cvl0:if(style(--_1pc:2000):210;style(--_1pc:2003):213;style(--_1pc:2006):216;else:0);
---cvh0:if(style(--pcg0:1):7;else:0);
---ctp0:round(down,max(var(--cth0),var(--cth0))/16);
---cswdps0:if(style(--cswdp0:0):);--cswdpk0:if(not style(--cswdp0:0):);
---cswdp_any:calc(var(--ctp0) + 1);
---cswdp0:if(style(--cswdp_any:0):0;else:if(style(--ctp0:0):1;else:0));
---cri0:if(style(--_1pc:1007):var(--_1cs_sp);else:0);
---cro0:if(style(--_1pc:1007):--lt(var(--_1cs_sp),1);else:0);
---pc:if(style(--_1pc:1000):--sel(calc(--ge(var(--_1r9),3) + --ge(var(--mb0),765)),-3,1001);style(--_1pc:1005):--sel(var(--_1r21),1000,1006);style(--_1pc:1006):--sel(calc(--lt(var(--_1cs_sp),1) + --ge(var(--_1cs_sp),3)),-5,1007);style(--_1pc:1007):calc(--ge(var(--_1cs_sp),1)*-5 + --lt(var(--_1cs_sp),1)*--sel(--lt(var(--_1cs_sp),1),--read_cs(0,var(--_1cs_sp)),var(--_1pc)));style(--_1pc:2000):--sel(--ge(var(--_1cs_sp),1),-5,2001);style(--pcg1:1):--sel(--ge(var(--_1cs_sp),1),-5,1000);style(--_1pc:2002):--sel(--ge(var(--_1cs_sp),2),-5,2003);style(--_1pc:2003):--sel(--ge(var(--_1cs_sp),1),-5,2004);style(--_1pc:2005):--sel(--ge(var(--_1cs_sp),2),-5,2006);style(--_1pc:2006):--sel(--ge(var(--_1cs_sp),1),-5,2007);style(--_1pc:2008):--sel(--ge(var(--_1cs_sp),2),-5,-1);else:--sel(--lt(var(--_1pc),0),var(--_1pc),calc(var(--_1pc) + 1)));
---wait_input:0;
---cs_sp:if(style(--_1pc:1006):--sel(--inrange(var(--_1cs_sp),1,3),calc(var(--_1cs_sp) - 1),var(--_1cs_sp));style(--pcg1:1):--sel(--lt(var(--_1cs_sp),1),calc(var(--_1cs_sp) + 1),var(--_1cs_sp));else:var(--_1cs_sp));
---r4:if(style(--_1pc:1001):calc(1 - abs(sign(calc(var(--_1r24) - var(--_1r16) - var(--_1r17)*256))));else:var(--_1r4));
---r5:if(style(--_1pc:1000):mod(calc(var(--_1r12) - var(--_1r8)),256);else:var(--_1r5));
---r6:if(style(--_1pc:1000):mod(calc(var(--_1r13) - var(--_1r9) - round(down,calc((var(--_1r8) - var(--_1r12) + 255)/256))),256);else:var(--_1r6));
---r7:if(style(--_1pc:1001):--nez(var(--_1r6));else:var(--_1r7));
---r8:if(style(--_1pc:1001):var(--_1r28);style((--_1pc:2001) or (--_1pc:2004)):0;style(--_1pc:2007):89;else:var(--_1r8));
---r9:if(style(--_1pc:1001):var(--_1r29);style(--pcg1:1):0;else:var(--_1r9));
---r10:if(style(--_1pc:1001):var(--_1r30);style(--pcg1:1):0;else:var(--_1r10));
---r11:if(style(--_1pc:1001):var(--_1r31);style(--pcg1:1):0;else:var(--_1r11));
---r12:if(style(--_1pc:2001):89;style((--_1pc:2004) or (--_1pc:2007)):29;else:var(--_1r12));
---r13:if(style(--_1pc:2001):0;style((--_1pc:2004) or (--_1pc:2007)):2;else:var(--_1r13));
---r16:if(style((--_1pc:2001) or (--_1pc:2007)):0;style(--_1pc:2004):34;else:var(--_1r16));
---r17:if(style((--_1pc:2001) or (--_1pc:2007)):1;style(--_1pc:2004):0;else:var(--_1r17));
---r20:if(style(--_1pc:1000):--sel(--lt(var(--_1r9),3),--mload(var(--mb0)),var(--_1r20));else:var(--_1r20));
---r21:if(style(--_1pc:1002):max(0,sign(calc(var(--_1r12) + var(--_1r13)*256 - var(--_1r8) - var(--_1r9)*256 - var(--_1r10)*65536 - var(--_1r11)*16777216)));else:var(--_1r21));
---r22:if(style(--_1pc:1000):--sel(--lt(var(--mb0),767),--mload(calc(var(--mb0) + 1)),var(--_1r22));else:var(--_1r22));
---r23:if(style(--_1pc:1000):--sel(--lt(var(--mb0),766),--mload(calc(var(--mb0) + 2)),var(--_1r23));else:var(--_1r23));
---r24:if(style(--_1pc:1000):--sel(--lt(var(--mb0),765),--mload(calc(var(--mb0) + 3)),var(--_1r24));else:var(--_1r24));
---r25:if(style(--_1pc:1000):1;else:var(--_2r25,0));
---r26:if(style(--_1pc:1003):calc(min(1,var(--_1r7) + var(--_1r33)));else:var(--_1r26));
---r27:if(style(--_1pc:1003):calc(min(1,var(--_1r7) + var(--_1r35)));else:var(--_1r27));
---r28:if(style(--_1pc:1000):mod(calc(var(--_1r8) + 4),256);style(--_1pc:1004):calc(var(--_1r37)*var(--_1r4));else:var(--_1r28));
---r29:if(style(--_1pc:1000):mod(calc(var(--_1r9) + round(down,calc((var(--_1r8) + 4)/256))),256);else:var(--_1r29));
---r30:if(style(--_1pc:1000):mod(calc(var(--_1r10) + round(down,calc((var(--_1r8) + var(--_1r9)*256 + 4)/65536))),256);else:var(--_1r30));
---r31:if(style(--_1pc:1000):mod(calc(var(--_1r11) + round(down,calc((var(--_1r8) + var(--_1r9)*256 + var(--_1r10)*65536 + 4)/16777216))),256);else:var(--_1r31));
---r32:if(style(--_1pc:1001):--lt(var(--_1r5),2);else:var(--_1r32));
---r33:if(style(--_1pc:1002):--eqz(var(--_1r32));else:var(--_1r33));
---r34:if(style(--_1pc:1001):--lt(var(--_1r5),3);else:var(--_1r34));
---r35:if(style(--_1pc:1002):--eqz(var(--_1r34));else:var(--_1r35));
---r36:if(style(--_1pc:1001):calc(1 - abs(sign(calc(var(--_1r20) - var(--_1r16) - var(--_1r17)*256))));else:var(--_1r36));
---r37:if(style(--_1pc:1003):calc(min(1,var(--_1r7) + var(--_1r41)));else:var(--_1r37));
---r38:if(style(--_1pc:1001):calc(1 - abs(sign(calc(var(--_1r22) - var(--_1r16) - var(--_1r17)*256))));else:var(--_1r38));
---r39:if(style(--_1pc:1001):calc(1 - abs(sign(calc(var(--_1r23) - var(--_1r16) - var(--_1r17)*256))));else:var(--_1r39));
---r40:if(style(--_1pc:1001):--lt(var(--_1r5),4);else:var(--_1r40));
---r41:if(style(--_1pc:1002):--eqz(var(--_1r40));else:var(--_1r41));
---r42:if(style(--_1pc:1004):calc(var(--_1r26)*var(--_1r38));else:var(--_1r42));
---r43:if(style(--_1pc:1004):calc(var(--_1r27)*var(--_1r39));else:var(--_1r43));
---fb:if(style(--_1pc:1002):var(--_1fb) --cond_char(var(--_1r36),92) --i2char(var(--_1r20));style(--_1pc:1005):var(--_1fb) --cond_char(var(--_1r42),92) --cond_char(var(--_1r26),var(--_1r22)) --cond_char(var(--_1r43),92) --cond_char(var(--_1r27),var(--_1r23)) --cond_char(var(--_1r28),92) --cond_char(var(--_1r37),var(--_1r24));else:var(--_1fb));
---ra:if(style(--_1pc:2008):"0x" "0" "0" "0" "0" "0" "0" "0" "0";else:var(--_2ra,"0x00000000"));
---pcg0:if(style((--_1pc:2000) or (--_1pc:2003) or (--_1pc:2006)):1;else:0);
---pcg1:if(style((--_1pc:2001) or (--_1pc:2004) or (--_1pc:2007)):1;else:0);
+--nb:if(style(--_0live:1):);
+--na:if(not style(--_0live:1):);
+@container style(--clk:3) or style(--clk:0) {
+--mri0:var(--nb,0) var(--na,if(style(--_1pc:0):var(--mb0);else:0));--mri1:var(--nb,0) var(--na,if(style(--_1pc:0):calc(var(--mb0) + 1);else:0));--mri2:var(--nb,0) var(--na,if(style(--_1pc:0):calc(var(--mb0) + 2);else:0));--mri3:var(--nb,0) var(--na,if(style(--_1pc:0):calc(var(--mb0) + 3);else:0));--mro0:var(--nb,0) var(--na,if(style(--_1pc:0):round(down,calc((1 - sign(calc(var(--_1r20) - 3)))/2));else:0));--mro1:var(--nb,0) var(--na,if(style(--_1pc:0):round(down,calc((1 - sign(calc(var(--mb0) - 767)))/2));else:0));--mro2:var(--nb,0) var(--na,if(style(--_1pc:0):round(down,calc((1 - sign(calc(var(--mb0) - 766)))/2));else:0));--mro3:var(--nb,0) var(--na,if(style(--_1pc:0):round(down,calc((1 - sign(calc(var(--mb0) - 765)))/2));else:0));--mb0:var(--nb,0) var(--na,if(style(--_1pc:0):calc(var(--_1r19) + var(--_1r20)*256);else:0));--csi0:var(--nb,0) var(--na,if(style(--pcg0:1):var(--_1cs_sp);else:0));--cso0:var(--nb,0) var(--na,if(style(--pcg0:1):round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2));else:0));--cth0:var(--nb,0) var(--na,if(style(--pcg0:1):calc(round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2))*(var(--_1cs_sp) + 1) - 1);else:-1));--cvl0:var(--nb,0) var(--na,if(style(--_1pc:8):10;style(--_1pc:11):13;style(--_1pc:14):16;else:0));--ctp0:round(down,max(var(--cth0),var(--cth0))/16);--cswdps0:var(--nb,0)var(--na,if(style(--cswdp0:0):));--cswdpk0:var(--nb,0)var(--na,if(not style(--cswdp0:0):));--cswdp_any:calc(var(--ctp0) + 1);--cswdp0:var(--nb,0)var(--na,if(style(--cswdp_any:0):0;else:if(style(--ctp0:0):1;else:0)));--cri0:var(--nb,0) var(--na,if(style(--_1pc:7):var(--_1cs_sp);else:0));--cro0:var(--nb,0) var(--na,if(style(--_1pc:7):round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2));else:0));--pc:var(--nb,0) var(--na,if(style(--_1pc:0):--sel(calc(round(up,calc((sign(calc(var(--_1r20) - 3)) + 1)/2)) + round(up,calc((sign(calc(var(--mb0) - 765)) + 1)/2))),-3,1);style(--_1pc:5):if(style(--_1r27:0):6;else:0);style(--_1pc:6):--sel(calc(round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2)) + round(up,calc((sign(calc(var(--_1cs_sp) - 3)) + 1)/2))),-5,7);style(--_1pc:7):calc(round(up,calc((sign(calc(var(--_1cs_sp) - 1)) + 1)/2))*-5 + round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2))*--sel(round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2)),--read_cs(0,var(--_1cs_sp)),var(--_1pc)));style(--_1pc:8):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 1)) + 1)/2)),-5,9);style(--pcg1:1):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 1)) + 1)/2)),-5,0);style(--_1pc:10):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 2)) + 1)/2)),-5,11);style(--_1pc:11):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 1)) + 1)/2)),-5,12);style(--_1pc:13):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 2)) + 1)/2)),-5,14);style(--_1pc:14):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 1)) + 1)/2)),-5,15);style(--_1pc:16):--sel(round(up,calc((sign(calc(var(--_1cs_sp) - 2)) + 1)/2)),-5,-1);else:--sel(round(down,calc((1 - sign(calc(var(--_1pc) - 0)))/2)),var(--_1pc),calc(var(--_1pc) + 1))));--wait_input:0;--cs_sp:var(--nb,0) var(--na,if(style(--_1pc:6):calc(var(--_1cs_sp) + --inrange(var(--_1cs_sp),1,3)*(calc(var(--_1cs_sp) - 1) - var(--_1cs_sp)));style(--pcg1:1):--sel(round(down,calc((1 - sign(calc(var(--_1cs_sp) - 1)))/2)),calc(var(--_1cs_sp) + 1),var(--_1cs_sp));else:var(--_1cs_sp)));--r8:var(--nb,0) var(--na,if(style(--_1pc:9):89;style((--_1pc:12) or (--_1pc:15)):29;else:var(--_1r8)));--r9:var(--nb,0) var(--na,if(style(--_1pc:9):0;style((--_1pc:12) or (--_1pc:15)):2;else:var(--_1r9)));--r12:var(--nb,0) var(--na,if(style((--_1pc:9) or (--_1pc:15)):0;style(--_1pc:12):34;else:var(--_1r12)));--r13:var(--nb,0) var(--na,if(style((--_1pc:9) or (--_1pc:15)):1;style(--_1pc:12):0;else:var(--_1r13)));--r16:var(--nb,0) var(--na,if(style(--_1pc:0):--sel(round(down,calc((1 - sign(calc(var(--mb0) - 767)))/2)),--mload(calc(var(--mb0) + 1)),var(--_1r16));else:var(--_1r16)));--r17:var(--nb,0) var(--na,if(style(--_1pc:0):--sel(round(down,calc((1 - sign(calc(var(--mb0) - 766)))/2)),--mload(calc(var(--mb0) + 2)),var(--_1r17));else:var(--_1r17)));--r18:var(--nb,0) var(--na,if(style(--_1pc:0):--sel(round(down,calc((1 - sign(calc(var(--mb0) - 765)))/2)),--mload(calc(var(--mb0) + 3)),var(--_1r18));else:var(--_1r18)));--r19:var(--nb,0) var(--na,if(style(--_1pc:0):1;style(--_1pc:1):var(--_1r28);style((--_1pc:9) or (--_1pc:12)):0;style(--_1pc:15):89;else:var(--_1r19)));--r20:var(--nb,0) var(--na,if(style(--_1pc:1):var(--_1r29);style(--pcg1:1):0;else:var(--_1r20)));--r21:var(--nb,0) var(--na,if(style(--_1pc:1):var(--_1r30);style(--pcg1:1):0;else:var(--_1r21)));--r22:var(--nb,0) var(--na,if(style(--_1pc:0):mod(calc(var(--_1r22) + round(down,calc((var(--_1r19) + var(--_1r20)*256 + var(--_1r21)*65536 + 4)/16777216))),256);style(--pcg1:1):0;else:var(--_1r22)));--r23:var(--nb,0) var(--na,if(style(--_1pc:0):mod(calc(var(--_1r8) - var(--_1r19)),256);style(--_1pc:1):calc(1 - abs(sign(calc(var(--_1r18) - var(--_1r12) - var(--_1r13)*256))));style(--_1pc:4):calc(var(--_1r26)*var(--_1r23));else:var(--_1r23)));--r24:var(--nb,0) var(--na,if(style(--_1pc:0):mod(calc(var(--_1r9) - var(--_1r20) - round(down,calc((var(--_1r19) - var(--_1r8) + 255)/256))),256);style(--_1pc:1):calc(1 - abs(sign(calc(var(--_1r16) - var(--_1r12) - var(--_1r13)*256))));style(--_1pc:4):calc(var(--_1r28)*var(--_1r24));else:var(--_1r24)));--r25:var(--nb,0) var(--na,if(style(--_1pc:1):calc(1 - abs(sign(calc(var(--_1r17) - var(--_1r12) - var(--_1r13)*256))));style(--_1pc:4):calc(var(--_1r29)*var(--_1r25));else:var(--_1r25)));--r26:var(--nb,0) var(--na,if(style(--_1pc:1):abs(sign(var(--_1r24)));style(--_1pc:3):calc(min(1,var(--_1r26) + var(--_1r30)));else:var(--_1r26)));--r27:var(--nb,0) var(--na,if(style(--_1pc:0):--sel(round(down,calc((1 - sign(calc(var(--_1r20) - 3)))/2)),--mload(var(--mb0)),var(--_1r27));style(--_1pc:2):max(0,sign(calc(var(--_1r8) + var(--_1r9)*256 - var(--_1r19) - var(--_1r20)*256 - var(--_1r21)*65536 - var(--_1r22)*16777216)));else:var(--_1r27)));--r28:var(--nb,0) var(--na,if(style(--_1pc:0):mod(calc(var(--_1r19) + 4),256);style(--_1pc:2):calc(1 - abs(sign(var(--_1r32))));style(--_1pc:3):calc(min(1,var(--_1r26) + var(--_1r28)));else:var(--_1r28)));--r29:var(--nb,0) var(--na,if(style(--_1pc:0):mod(calc(var(--_1r20) + round(down,calc((var(--_1r19) + 4)/256))),256);style(--_1pc:2):calc(1 - abs(sign(var(--_1r33))));style(--_1pc:3):calc(min(1,var(--_1r26) + var(--_1r29)));else:var(--_1r29)));--r30:var(--nb,0) var(--na,if(style(--_1pc:0):mod(calc(var(--_1r21) + round(down,calc((var(--_1r19) + var(--_1r20)*256 + 4)/65536))),256);style(--_1pc:2):calc(1 - abs(sign(var(--_1r34))));else:var(--_1r30)));--r31:var(--nb,0) var(--na,if(style(--_1pc:1):calc(1 - abs(sign(calc(var(--_1r27) - var(--_1r12) - var(--_1r13)*256))));else:var(--_1r31)));--r32:var(--nb,0) var(--na,if(style(--_1pc:1):round(down,calc((1 - sign(calc(var(--_1r23) - 2)))/2));else:var(--_1r32)));--r33:var(--nb,0) var(--na,if(style(--_1pc:1):round(down,calc((1 - sign(calc(var(--_1r23) - 3)))/2));else:var(--_1r33)));--r34:var(--nb,0) var(--na,if(style(--_1pc:1):round(down,calc((1 - sign(calc(var(--_1r23) - 4)))/2));else:var(--_1r34)));--fb:var(--nb,0) var(--na,if(style(--_1pc:2):var(--_1fb) --cond_char(var(--_1r31),92) --i2char(var(--_1r27));style(--_1pc:5):var(--_1fb) --cond_char(var(--_1r24),92) --cond_char(var(--_1r28),var(--_1r16)) --cond_char(var(--_1r25),92) --cond_char(var(--_1r29),var(--_1r17)) --cond_char(var(--_1r23),92) --cond_char(var(--_1r26),var(--_1r18));else:var(--_1fb)));--ra:var(--nb,0) var(--na,if(style(--_1pc:16):"0x" "0" "0" "0" "0" "0" "0" "0" "0";else:var(--_2ra,"0x00000000")));--pcg0:var(--nb,0)var(--na,if(style((--_1pc:8) or (--_1pc:11) or (--_1pc:14)):1;else:0));--pcg1:var(--nb,0)var(--na,if(style((--_1pc:9) or (--_1pc:12) or (--_1pc:15)):1;else:0));}
 }
 @function --sel(--c <integer>,--t <number>,--f <number>) returns <number> { result:if(style(--c:0):var(--f);else:var(--t));}
-@function --eqz(--a <number>) returns <integer> { result:if(style(--a:0):1;else:0);}
-@function --nez(--a <number>) returns <integer> { result:if(style(--a:0):0;else:1);}
-@function --eq(--a <number>,--b <number>) returns <integer> { result:calc(1 - abs(sign(round(down,calc(var(--a) - var(--b))))));}
-@function --eq1(--a <number>) returns <integer> { result:if(style(--a:1):1;else:0);}
-@function --ne(--a <number>,--b <number>) returns <integer> { result:abs(sign(calc(var(--a) - var(--b))));}
 @function --lt(--a <number>,--b <number>) returns <integer> { result:round(down,calc((1 - sign(calc(var(--a) - var(--b))))/2));}
-@function --ge(--a <number>,--b <number>) returns <integer> { result:round(up,calc((sign(calc(var(--a) - var(--b))) + 1)/2));}
 @function --inrange(--x <number>,--lo <number>,--hi <number>) returns <integer> { result:calc(--lt(var(--x),var(--hi)) - --lt(var(--x),var(--lo)));}
 @function --mhalf(--byte <number>) returns <integer> { result:round(down,calc(var(--byte)/2));}
-@function --mpar(--byte <number>) returns <integer> { result:mod(var(--byte),2);}
-@function --mlo(--w <number>) returns <integer> { result:mod(var(--w),256);}
-@function --mhi(--w <number>) returns <integer> { result:mod(round(down,calc(var(--w)/256)),256);}
 @function --mload(--byte <number>) returns <integer> { result:mod(round(down,calc(--read_m16(round(down,var(--byte)/64),--mhalf(var(--byte)))/(1 + 255*mod(var(--byte),2)))),256);}
-@function --i2char(--i <integer>) returns <string> { result:if(style(--i:-1):"";style(--i:8):"";style(--i:9):"    ";style(--i:10):"\a ";style(--i:32):" ";style(--i:33):"!";style(--i:34):"\"";style(--i:35):"#";style(--i:36):"$";style(--i:37):"%";style(--i:38):"&";style(--i:39):"'";style(--i:40):"(";style(--i:41):")";style(--i:42):"*";style(--i:43):"+";style(--i:44):",";style(--i:45):"-";style(--i:46):".";style(--i:47):"/";style(--i:48):"0";style(--i:49):"1";style(--i:50):"2";style(--i:51):"3";style(--i:52):"4";style(--i:53):"5";style(--i:54):"6";style(--i:55):"7";style(--i:56):"8";style(--i:57):"9";style(--i:58):":";style(--i:59):";";style(--i:60):"<";style(--i:61):"=";style(--i:62):">";style(--i:64):"@";style(--i:65):"A";style(--i:66):"B";style(--i:67):"C";style(--i:68):"D";style(--i:69):"E";style(--i:70):"F";style(--i:71):"G";style(--i:72):"H";style(--i:73):"I";style(--i:74):"J";style(--i:75):"K";style(--i:76):"L";style(--i:77):"M";style(--i:78):"N";style(--i:79):"O";style(--i:80):"P";style(--i:81):"Q";style(--i:82):"R";style(--i:83):"S";style(--i:84):"T";style(--i:85):"U";style(--i:86):"V";style(--i:87):"W";style(--i:88):"X";style(--i:89):"Y";style(--i:90):"Z";style(--i:91):"[";style(--i:92):"\\";style(--i:93):"]";style(--i:94):"^";style(--i:95):"_";style(--i:96):"`";style(--i:97):"a";style(--i:98):"b";style(--i:99):"c";style(--i:100):"d";style(--i:101):"e";style(--i:102):"f";style(--i:103):"g";style(--i:104):"h";style(--i:105):"i";style(--i:106):"j";style(--i:107):"k";style(--i:108):"l";style(--i:109):"m";style(--i:110):"n";style(--i:111):"o";style(--i:112):"p";style(--i:113):"q";style(--i:114):"r";style(--i:115):"s";style(--i:116):"t";style(--i:117):"u";style(--i:118):"v";style(--i:119):"w";style(--i:120):"x";style(--i:121):"y";style(--i:122):"z";style(--i:123):"{";style(--i:124):"|";style(--i:125):"}";style(--i:126):"~";else:"?");}
+@function --i2char_u(--i) { result:if(style(--i:-1):"";style(--i:8):"";style(--i:9):"    ";style(--i:10):"\a ";style(--i:32):" ";style(--i:33):"!";style(--i:34):"\"";style(--i:35):"#";style(--i:36):"$";style(--i:37):"%";style(--i:38):"&";style(--i:39):"'";style(--i:40):"(";style(--i:41):")";style(--i:42):"*";style(--i:43):"+";style(--i:44):",";style(--i:45):"-";style(--i:46):".";style(--i:47):"/";style(--i:48):"0";style(--i:49):"1";style(--i:50):"2";style(--i:51):"3";style(--i:52):"4";style(--i:53):"5";style(--i:54):"6";style(--i:55):"7";style(--i:56):"8";style(--i:57):"9";style(--i:58):":";style(--i:59):";";style(--i:60):"<";style(--i:61):"=";style(--i:62):">";style(--i:64):"@";style(--i:65):"A";style(--i:66):"B";style(--i:67):"C";style(--i:68):"D";style(--i:69):"E";style(--i:70):"F";style(--i:71):"G";style(--i:72):"H";style(--i:73):"I";style(--i:74):"J";style(--i:75):"K";style(--i:76):"L";style(--i:77):"M";style(--i:78):"N";style(--i:79):"O";style(--i:80):"P";style(--i:81):"Q";style(--i:82):"R";style(--i:83):"S";style(--i:84):"T";style(--i:85):"U";style(--i:86):"V";style(--i:87):"W";style(--i:88):"X";style(--i:89):"Y";style(--i:90):"Z";style(--i:91):"[";style(--i:92):"\\";style(--i:93):"]";style(--i:94):"^";style(--i:95):"_";style(--i:96):"`";style(--i:97):"a";style(--i:98):"b";style(--i:99):"c";style(--i:100):"d";style(--i:101):"e";style(--i:102):"f";style(--i:103):"g";style(--i:104):"h";style(--i:105):"i";style(--i:106):"j";style(--i:107):"k";style(--i:108):"l";style(--i:109):"m";style(--i:110):"n";style(--i:111):"o";style(--i:112):"p";style(--i:113):"q";style(--i:114):"r";style(--i:115):"s";style(--i:116):"t";style(--i:117):"u";style(--i:118):"v";style(--i:119):"w";style(--i:120):"x";style(--i:121):"y";style(--i:122):"z";style(--i:123):"{";style(--i:124):"|";style(--i:125):"}";style(--i:126):"~";else:"?");}
+@function --i2char(--i <integer>) { result:--i2char_u(var(--i));}
 @function --cond_char(--c <integer>,--v <integer>) returns <string> { result:if(style(--c:0):"";else:--i2char(var(--v)));}
-@function --hex(--i <integer>) returns <string> { result:if(style(--i:1):"1";style(--i:2):"2";style(--i:3):"3";style(--i:4):"4";style(--i:5):"5";style(--i:6):"6";style(--i:7):"7";style(--i:8):"8";style(--i:9):"9";style(--i:10):"a";style(--i:11):"b";style(--i:12):"c";style(--i:13):"d";style(--i:14):"e";style(--i:15):"f";else:"0");}
-@function --read_m16_0(--i <integer>) returns <integer> { result:if(style(--i:0):27944;style(--i:1):25711;style(--i:2):27765;style(--i:3):10341;style(--i:4):28009;style(--i:5):28528;style(--i:6):29810;style(--i:7):8736;style(--i:8):28261;style(--i:9):8822;style(--i:10):8736;style(--i:11):30064;style(--i:12):25460;style(--i:13):24936;style(--i:14):8818;style(--i:15):26152;style(--i:16):28277;style(--i:17):10339;style(--i:18):24944;style(--i:19):24946;style(--i:20):8301;style(--i:21):13161;style(--i:22):10546;style(--i:23):29224;style(--i:24):29541;style(--i:25):27765;style(--i:26):8308;style(--i:27):13161;style(--i:28):10546;style(--i:29):10537;style(--i:30):27944;style(--i:31):28005;else:0);}
-@function --read_m16_1(--i <integer>) returns <integer> { result:if(style(--i:32):29295;style(--i:33):8313;style(--i:34):10545;style(--i:35):25640;style(--i:36):29793;style(--i:37):10337;style(--i:38):13161;style(--i:39):11826;style(--i:40):28515;style(--i:41):29550;style(--i:42):8308;style(--i:43):10544;style(--i:44):8738;style(--i:45):10281;style(--i:46):30054;style(--i:47):25454;style(--i:48):28712;style(--i:49):29281;style(--i:50):28001;style(--i:51):26912;style(--i:52):12851;style(--i:53):26912;style(--i:54):12851;style(--i:55):26912;style(--i:56):12851;style(--i:57):10281;style(--i:58):28524;style(--i:59):28783;style(--i:60):26920;style(--i:61):10342;style(--i:62):13161;style(--i:63):11826;else:0);}
-@function --read_m16_2(--i <integer>) returns <integer> { result:if(style(--i:64):29029;style(--i:65):26920;style(--i:66):12851;style(--i:67):27694;style(--i:68):24943;style(--i:69):14436;style(--i:70):30047;style(--i:71):27688;style(--i:72):25455;style(--i:73):27745;style(--i:74):26414;style(--i:75):29797;style(--i:76):12320;style(--i:77):10537;style(--i:78):27688;style(--i:79):25455;style(--i:80):27745;style(--i:81):26414;style(--i:82):29797;style(--i:83):12832;style(--i:84):10537;style(--i:85):29736;style(--i:86):25960;style(--i:87):10350;style(--i:88):29284;style(--i:89):28783;style(--i:90):25384;style(--i:91):27745;style(--i:92):8300;style(--i:93):10288;style(--i:94):13161;style(--i:95):11826;else:0);}
-@function --read_m16_3(--i <integer>) returns <integer> { result:if(style(--i:96):28515;style(--i:97):29550;style(--i:98):8308;style(--i:99):12857;style(--i:100):10537;style(--i:101):10537;style(--i:102):10281;style(--i:103):29284;style(--i:104):28783;style(--i:105):25384;style(--i:106):27745;style(--i:107):8300;style(--i:108):10288;style(--i:109):13161;style(--i:110):11826;style(--i:111):28524;style(--i:112):25697;style(--i:113):24376;style(--i:114):10357;style(--i:115):28524;style(--i:116):24931;style(--i:117):11884;style(--i:118):25959;style(--i:119):8308;style(--i:120):10544;style(--i:121):10537;style(--i:122):10281;style(--i:123):28524;style(--i:124):24931;style(--i:125):11884;style(--i:126):25971;style(--i:127):8308;else:0);}
-@function --read_m16_4(--i <integer>) returns <integer> { result:if(style(--i:128):10288;style(--i:129):13161;style(--i:130):11826;style(--i:131):25697;style(--i:132):10340;style(--i:133):28524;style(--i:134):24931;style(--i:135):11884;style(--i:136):25959;style(--i:137):8308;style(--i:138):10544;style(--i:139):26920;style(--i:140):12851;style(--i:141):25390;style(--i:142):28271;style(--i:143):29811;style(--i:144):12576;style(--i:145):10537;style(--i:146):10281;style(--i:147):29282;style(--i:148):26975;style(--i:149):8294;style(--i:150):10288;style(--i:151):13161;style(--i:152):11826;style(--i:153):29804;style(--i:154):30047;style(--i:155):27688;style(--i:156):25455;style(--i:157):27745;style(--i:158):26414;style(--i:159):29797;else:0);}
-@function --read_m16_5(--i <integer>) returns <integer> { result:if(style(--i:160):12320;style(--i:161):10281;style(--i:162):28524;style(--i:163):24931;style(--i:164):11884;style(--i:165):25959;style(--i:166):8308;style(--i:167):10545;style(--i:168):10537;style(--i:169):10537;style(--i:170):26152;style(--i:171):28277;style(--i:172):10339;style(--i:173):30821;style(--i:174):28528;style(--i:175):29810;style(--i:176):8736;style(--i:177):29535;style(--i:178):24948;style(--i:179):29810;style(--i:180):10530;style(--i:181):29224;style(--i:182):29541;style(--i:183):27765;style(--i:184):8308;style(--i:185):13161;style(--i:186):10546;style(--i:187):25384;style(--i:188):27745;style(--i:189):8300;style(--i:190):10289;style(--i:191):13161;else:0);}
-@function --read_m16_6(--i <integer>) returns <integer> { result:if(style(--i:192):11826;style(--i:193):28515;style(--i:194):29550;style(--i:195):8308;style(--i:196):10544;style(--i:197):26920;style(--i:198):12851;style(--i:199):25390;style(--i:200):28271;style(--i:201):29811;style(--i:202):14368;style(--i:203):10553;style(--i:204):26920;style(--i:205):12851;style(--i:206):25390;style(--i:207):28271;style(--i:208):29811;style(--i:209):12832;style(--i:210):13877;style(--i:211):10537;style(--i:212):25384;style(--i:213):27745;style(--i:214):8300;style(--i:215):10289;style(--i:216):13161;style(--i:217):11826;style(--i:218):28515;style(--i:219):29550;style(--i:220):8308;style(--i:221):10544;style(--i:222):26920;style(--i:223):12851;else:0);}
-@function --read_m16_7(--i <integer>) returns <integer> { result:if(style(--i:224):25390;style(--i:225):28271;style(--i:226):29811;style(--i:227):13600;style(--i:228):12596;style(--i:229):10281;style(--i:230):13161;style(--i:231):11826;style(--i:232):28515;style(--i:233):29550;style(--i:234):8308;style(--i:235):13363;style(--i:236):10537;style(--i:237):25384;style(--i:238):27745;style(--i:239):8300;style(--i:240):10289;style(--i:241):13161;style(--i:242):11826;style(--i:243):28515;style(--i:244):29550;style(--i:245):8308;style(--i:246):14648;style(--i:247):10281;style(--i:248):13161;style(--i:249):11826;style(--i:250):28515;style(--i:251):29550;style(--i:252):8308;style(--i:253):13365;style(--i:254):10545;style(--i:255):26920;else:0);}
-@function --read_m16_8(--i <integer>) returns <integer> { result:if(style(--i:256):12851;style(--i:257):25390;style(--i:258):28271;style(--i:259):29811;style(--i:260):12832;style(--i:261):13877;style(--i:262):10537;style(--i:263):26920;style(--i:264):12851;style(--i:265):25390;style(--i:266):28271;style(--i:267):29811;style(--i:268):12320;style(--i:269):10537;style(--i:270):41;else:0);}
-@function --read_m16_9(--i <integer>) returns <integer> { result:0;}
-@function --read_m16_10(--i <integer>) returns <integer> { result:0;}
-@function --read_m16_11(--i <integer>) returns <integer> { result:0;}
+@function --hex_u(--i) { result:if(style(--i:1):"1";style(--i:2):"2";style(--i:3):"3";style(--i:4):"4";style(--i:5):"5";style(--i:6):"6";style(--i:7):"7";style(--i:8):"8";style(--i:9):"9";style(--i:10):"a";style(--i:11):"b";style(--i:12):"c";style(--i:13):"d";style(--i:14):"e";style(--i:15):"f";else:"0");}
+@function --hex(--i <integer>) { result:--hex_u(var(--i));}
+@function --read_m16_0(--i) { result:if(style(--i:0):27944;style(--i:1):25711;style(--i:2):27765;style(--i:3):10341;style(--i:4):28009;style(--i:5):28528;style(--i:6):29810;style(--i:7):8736;style(--i:8):28261;style(--i:9):8822;style(--i:10):8736;style(--i:11):30064;style(--i:12):25460;style(--i:13):24936;style(--i:14):8818;style(--i:15):26152;style(--i:16):28277;style(--i:17):10339;style(--i:18):24944;style(--i:19):24946;style(--i:20):8301;style(--i:21):13161;style(--i:22):10546;style(--i:23):29224;style(--i:24):29541;style(--i:25):27765;style(--i:26):8308;style(--i:27):13161;style(--i:28):10546;style(--i:29):10537;style(--i:30):27944;style(--i:31):28005;else:0);}
+@function --read_m16_1(--i) { result:if(style(--i:32):29295;style(--i:33):8313;style(--i:34):10545;style(--i:35):25640;style(--i:36):29793;style(--i:37):10337;style(--i:38):13161;style(--i:39):11826;style(--i:40):28515;style(--i:41):29550;style(--i:42):8308;style(--i:43):10544;style(--i:44):8738;style(--i:45):10281;style(--i:46):30054;style(--i:47):25454;style(--i:48):28712;style(--i:49):29281;style(--i:50):28001;style(--i:51):26912;style(--i:52):12851;style(--i:53):26912;style(--i:54):12851;style(--i:55):26912;style(--i:56):12851;style(--i:57):10281;style(--i:58):28524;style(--i:59):28783;style(--i:60):26920;style(--i:61):10342;style(--i:62):13161;style(--i:63):11826;else:0);}
+@function --read_m16_2(--i) { result:if(style(--i:64):29029;style(--i:65):26920;style(--i:66):12851;style(--i:67):27694;style(--i:68):24943;style(--i:69):14436;style(--i:70):30047;style(--i:71):27688;style(--i:72):25455;style(--i:73):27745;style(--i:74):26414;style(--i:75):29797;style(--i:76):12320;style(--i:77):10537;style(--i:78):27688;style(--i:79):25455;style(--i:80):27745;style(--i:81):26414;style(--i:82):29797;style(--i:83):12832;style(--i:84):10537;style(--i:85):29736;style(--i:86):25960;style(--i:87):10350;style(--i:88):29284;style(--i:89):28783;style(--i:90):25384;style(--i:91):27745;style(--i:92):8300;style(--i:93):10288;style(--i:94):13161;style(--i:95):11826;else:0);}
+@function --read_m16_3(--i) { result:if(style(--i:96):28515;style(--i:97):29550;style(--i:98):8308;style(--i:99):12857;style(--i:100):10537;style(--i:101):10537;style(--i:102):10281;style(--i:103):29284;style(--i:104):28783;style(--i:105):25384;style(--i:106):27745;style(--i:107):8300;style(--i:108):10288;style(--i:109):13161;style(--i:110):11826;style(--i:111):28524;style(--i:112):25697;style(--i:113):24376;style(--i:114):10357;style(--i:115):28524;style(--i:116):24931;style(--i:117):11884;style(--i:118):25959;style(--i:119):8308;style(--i:120):10544;style(--i:121):10537;style(--i:122):10281;style(--i:123):28524;style(--i:124):24931;style(--i:125):11884;style(--i:126):25971;style(--i:127):8308;else:0);}
+@function --read_m16_4(--i) { result:if(style(--i:128):10288;style(--i:129):13161;style(--i:130):11826;style(--i:131):25697;style(--i:132):10340;style(--i:133):28524;style(--i:134):24931;style(--i:135):11884;style(--i:136):25959;style(--i:137):8308;style(--i:138):10544;style(--i:139):26920;style(--i:140):12851;style(--i:141):25390;style(--i:142):28271;style(--i:143):29811;style(--i:144):12576;style(--i:145):10537;style(--i:146):10281;style(--i:147):29282;style(--i:148):26975;style(--i:149):8294;style(--i:150):10288;style(--i:151):13161;style(--i:152):11826;style(--i:153):29804;style(--i:154):30047;style(--i:155):27688;style(--i:156):25455;style(--i:157):27745;style(--i:158):26414;style(--i:159):29797;else:0);}
+@function --read_m16_5(--i) { result:if(style(--i:160):12320;style(--i:161):10281;style(--i:162):28524;style(--i:163):24931;style(--i:164):11884;style(--i:165):25959;style(--i:166):8308;style(--i:167):10545;style(--i:168):10537;style(--i:169):10537;style(--i:170):26152;style(--i:171):28277;style(--i:172):10339;style(--i:173):30821;style(--i:174):28528;style(--i:175):29810;style(--i:176):8736;style(--i:177):29535;style(--i:178):24948;style(--i:179):29810;style(--i:180):10530;style(--i:181):29224;style(--i:182):29541;style(--i:183):27765;style(--i:184):8308;style(--i:185):13161;style(--i:186):10546;style(--i:187):25384;style(--i:188):27745;style(--i:189):8300;style(--i:190):10289;style(--i:191):13161;else:0);}
+@function --read_m16_6(--i) { result:if(style(--i:192):11826;style(--i:193):28515;style(--i:194):29550;style(--i:195):8308;style(--i:196):10544;style(--i:197):26920;style(--i:198):12851;style(--i:199):25390;style(--i:200):28271;style(--i:201):29811;style(--i:202):14368;style(--i:203):10553;style(--i:204):26920;style(--i:205):12851;style(--i:206):25390;style(--i:207):28271;style(--i:208):29811;style(--i:209):12832;style(--i:210):13877;style(--i:211):10537;style(--i:212):25384;style(--i:213):27745;style(--i:214):8300;style(--i:215):10289;style(--i:216):13161;style(--i:217):11826;style(--i:218):28515;style(--i:219):29550;style(--i:220):8308;style(--i:221):10544;style(--i:222):26920;style(--i:223):12851;else:0);}
+@function --read_m16_7(--i) { result:if(style(--i:224):25390;style(--i:225):28271;style(--i:226):29811;style(--i:227):13600;style(--i:228):12596;style(--i:229):10281;style(--i:230):13161;style(--i:231):11826;style(--i:232):28515;style(--i:233):29550;style(--i:234):8308;style(--i:235):13363;style(--i:236):10537;style(--i:237):25384;style(--i:238):27745;style(--i:239):8300;style(--i:240):10289;style(--i:241):13161;style(--i:242):11826;style(--i:243):28515;style(--i:244):29550;style(--i:245):8308;style(--i:246):14648;style(--i:247):10281;style(--i:248):13161;style(--i:249):11826;style(--i:250):28515;style(--i:251):29550;style(--i:252):8308;style(--i:253):13365;style(--i:254):10545;style(--i:255):26920;else:0);}
+@function --read_m16_8(--i) { result:if(style(--i:256):12851;style(--i:257):25390;style(--i:258):28271;style(--i:259):29811;style(--i:260):12832;style(--i:261):13877;style(--i:262):10537;style(--i:263):26920;style(--i:264):12851;style(--i:265):25390;style(--i:266):28271;style(--i:267):29811;style(--i:268):12320;style(--i:269):10537;style(--i:270):41;else:0);}
+@function --read_m16_9(--i) { result:0;}
+@function --read_m16_10(--i) { result:0;}
+@function --read_m16_11(--i) { result:0;}
 @function --read_m16(--c <integer>,--i <integer>) returns <integer> { result:if(style(--c:0):--read_m16_0(var(--i));style(--c:1):--read_m16_1(var(--i));style(--c:2):--read_m16_2(var(--i));style(--c:3):--read_m16_3(var(--i));style(--c:4):--read_m16_4(var(--i));style(--c:5):--read_m16_5(var(--i));style(--c:6):--read_m16_6(var(--i));style(--c:7):--read_m16_7(var(--i));style(--c:8):--read_m16_8(var(--i));style(--c:9):--read_m16_9(var(--i));style(--c:10):--read_m16_10(var(--i));style(--c:11):--read_m16_11(var(--i));else:0);}
 @function --read_cs(--c <integer>,--i <integer>) returns <integer> { result:if(style(--i:0):var(--_2cs0,0);else:0);}
-@function --csmerge(--idx <integer>,--prev <integer>) returns <integer> { result:calc(if(style(--cth0:var(--idx)):var(--cvl0);else:--mlo(var(--prev))) + if(style(--cth0:var(--idx)):var(--cvh0);else:--mhi(var(--prev)))*256);}
+@function --csmerge(--idx <integer>,--prev <integer>) returns <integer> { result:calc(if(style(--cth0:var(--idx)):var(--cvl0);else:mod(var(--prev),256)) + if(style(--cth0:var(--idx)):0;else:mod(round(down,calc(var(--prev)/256)),256))*256);}
 @keyframes store {
 0%,100% {
 --_2pc:var(--_0pc);
---_2r4:var(--_0r4);--_2r5:var(--_0r5);--_2r6:var(--_0r6);--_2r7:var(--_0r7);
---_2r8:var(--_0r8);--_2r9:var(--_0r9);--_2r10:var(--_0r10);--_2r11:var(--_0r11);--_2r12:var(--_0r12);--_2r13:var(--_0r13);--_2r16:var(--_0r16);--_2r17:var(--_0r17);--_2r20:var(--_0r20);--_2r21:var(--_0r21);--_2r22:var(--_0r22);--_2r23:var(--_0r23);
+--_2r8:var(--_0r8);--_2r9:var(--_0r9);--_2r12:var(--_0r12);--_2r13:var(--_0r13);--_2r16:var(--_0r16);--_2r17:var(--_0r17);--_2r18:var(--_0r18);--_2r19:var(--_0r19);--_2r20:var(--_0r20);--_2r21:var(--_0r21);--_2r22:var(--_0r22);--_2r23:var(--_0r23);
 --_2r24:var(--_0r24);--_2r25:var(--_0r25);--_2r26:var(--_0r26);--_2r27:var(--_0r27);--_2r28:var(--_0r28);--_2r29:var(--_0r29);--_2r30:var(--_0r30);--_2r31:var(--_0r31);
---_2r32:var(--_0r32);--_2r33:var(--_0r33);--_2r34:var(--_0r34);--_2r35:var(--_0r35);--_2r36:var(--_0r36);--_2r37:var(--_0r37);--_2r38:var(--_0r38);--_2r39:var(--_0r39);
---_2r40:var(--_0r40);--_2r41:var(--_0r41);--_2r42:var(--_0r42);--_2r43:var(--_0r43);
+--_2r32:var(--_0r32);--_2r33:var(--_0r33);--_2r34:var(--_0r34);
 --_2cs_sp:var(--_0cs_sp);
 --_2cs0:var(--_0cs0);
 --_2fb:var(--_0fb);
@@ -180,14 +107,12 @@ animation-play-state:paused,paused;
 }
 @keyframes execute {
 0%,100% {
---_0pc:var(--pc);
---_0r4:var(--r4);--_0r5:var(--r5);--_0r6:var(--r6);--_0r7:var(--r7);
---_0r8:var(--r8);--_0r9:var(--r9);--_0r10:var(--r10);--_0r11:var(--r11);--_0r12:var(--r12);--_0r13:var(--r13);--_0r16:var(--r16);--_0r17:var(--r17);--_0r20:var(--r20);--_0r21:var(--r21);--_0r22:var(--r22);--_0r23:var(--r23);
+--_0live:1;--_0pc:var(--pc);
+--_0r8:var(--r8);--_0r9:var(--r9);--_0r12:var(--r12);--_0r13:var(--r13);--_0r16:var(--r16);--_0r17:var(--r17);--_0r18:var(--r18);--_0r19:var(--r19);--_0r20:var(--r20);--_0r21:var(--r21);--_0r22:var(--r22);--_0r23:var(--r23);
 --_0r24:var(--r24);--_0r25:var(--r25);--_0r26:var(--r26);--_0r27:var(--r27);--_0r28:var(--r28);--_0r29:var(--r29);--_0r30:var(--r30);--_0r31:var(--r31);
---_0r32:var(--r32);--_0r33:var(--r33);--_0r34:var(--r34);--_0r35:var(--r35);--_0r36:var(--r36);--_0r37:var(--r37);--_0r38:var(--r38);--_0r39:var(--r39);
---_0r40:var(--r40);--_0r41:var(--r41);--_0r42:var(--r42);--_0r43:var(--r43);
+--_0r32:var(--r32);--_0r33:var(--r33);--_0r34:var(--r34);
 --_0cs_sp:var(--cs_sp);
---_0cs0:var(--cswdps0,--csmerge(0,var(--_2cs0,0))) var(--cswdpk0,var(--_2cs0,0));
+--_0cs0:var(--cswdps0,--csmerge(0,var(--_2cs0,0)))var(--cswdpk0,var(--_2cs0,0));
 --_0fb:var(--fb);
 --_0ra:var(--ra);
 }
@@ -300,7 +225,7 @@ animation-play-state:paused,paused;
 .csvis::before { content:"";position:absolute;left:-8px;top:-8px;width:8px;height:8px;background:transparent;pointer-events:none;z-index:2;}
 .csvis::after { z-index:1;}
 @container style(--clk:3) {
-.csvis { --csv-0:8px 8px hsl(0 0% calc(--mlo(var(--_0cs0))*100%/255)),16px 8px hsl(0 0% calc(--mhi(var(--_0cs0))*100%/255));}
+.csvis { --csv-0:8px 8px hsl(0 0% calc(mod(var(--_0cs0,0),256)*100%/255)),16px 8px hsl(0 0% calc(mod(round(down,calc(var(--_0cs0,0)/256)),256)*100%/255));}
 .csvis::after { box-shadow:var(--csv-0),0 0 transparent;}
 .csvis { --csh-0:calc((mod(var(--cri0),64)*2*8px) + 8px) calc((round(down,calc((calc(var(--cri0)*2))/128))*8px) + 8px) rgba(48,170,84,calc(0.72*var(--cro0))),calc((mod(var(--csi0),64)*2*8px) + 8px) calc((round(down,calc((calc(var(--csi0)*2))/128))*8px) + 8px) rgba(38,112,255,calc(0.88*var(--cso0)));}
 .csvis::before { box-shadow:var(--csh-0),0 0 transparent;}
@@ -369,6 +294,18 @@ Please try an up-to-date Chromium-based browser.
 
 
 
+    const KB_SHIFT_MAP = {
+        96: 126, 49: 33, 50: 64, 51: 35, 52: 36, 53: 37, 54: 94, 55: 38,
+        56: 42, 57: 40, 48: 41, 45: 95, 61: 43, 91: 123, 93: 125, 92: 124,
+        59: 58, 39: 34, 44: 60, 46: 62, 47: 63,
+    };
+    function decodeVirtualKey(dataKey, shifted) {
+        if (!shifted) return dataKey;
+        if (dataKey >= 97 && dataKey <= 122) return dataKey - 32;
+        return KB_SHIFT_MAP[dataKey] != null ? KB_SHIFT_MAP[dataKey] : dataKey;
+    }
+
+
     function scheduleAnimation() {
         if (animationPending || halted) return;
         animationPending = true;
@@ -376,12 +313,16 @@ Please try an up-to-date Chromium-based browser.
     }
 
 
+
+
     function tickSingleInstruction() {
         for (let i = 0; i < phasesPerInstruction; i++) {
             const phase = clock;
+            let hasP2 = true;
             clkEl.style.setProperty("--clk", String(phase), "important");
             clock = (clock + 1) & 3;
-            getComputedStyle(terminalEl).getPropertyValue("--_1pc");
+            const cs = getComputedStyle(terminalEl);
+            cs.getPropertyValue("--_1pc");
         }
     }
 
@@ -403,16 +344,26 @@ Please try an up-to-date Chromium-based browser.
         animationPending = false;
         if (halted) return;
 
-        let instructionsThisFrame = 1;
-
         let style = getComputedStyle(terminalEl);
         let pc = readPc(style);
-        if (instructionsThisFrame > 0) {
-            const batch = runInstructionBatch(instructionsThisFrame);
-            style = batch.style;
-            pc = batch.pc;
-            halted = batch.halted;
-        }
+
+        const MAX_BATCH = 64;
+        const frameDeadline = performance.now() + 50;
+        let batchCount = 0;
+        do {
+            tickSingleInstruction();
+            style = getComputedStyle(terminalEl);
+            pc = readPc(style);
+            if (!Number.isNaN(pc) && terminalPcs.has(pc)) {
+                halted = true;
+                break;
+            }
+            if (style.getPropertyValue("--wait_input").trim() === "1") {
+                break;
+            }
+            batchCount += 1;
+        } while (batchCount < MAX_BATCH && performance.now() < frameDeadline);
+
 
         if (followScreenBottom) {
             scrollScreenToBottom();
@@ -426,8 +377,72 @@ Please try an up-to-date Chromium-based browser.
     }
 
 
+    function initializeJsKeyboard() {
+        const kbEl = document.querySelector(".kb");
+        const shiftToggle = document.getElementById("shift-toggle");
+        let heldByPointer = false;
+        let heldByKey = false;
+        const setLiveKey = (code) => {
+            if (code == null) {
+                clkEl.style.removeProperty("--kb");
+            } else {
+                clkEl.style.setProperty("--kb", String(code), "important");
+            }
+        };
+        const clearPointerKey = () => {
+            if (!heldByPointer) return;
+            heldByPointer = false;
+            if (!heldByKey) setLiveKey(null);
+        };
+        if (kbEl) {
+            kbEl.addEventListener("pointerdown", (event) => {
+                if (halted) return;
+                if (!(event.target instanceof Element)) return;
+                const keyEl = event.target.closest(".key[data-key]");
+                if (!keyEl) return;
+                const dataKey = Number.parseInt(keyEl.getAttribute("data-key"), 10);
+                if (!Number.isFinite(dataKey)) return;
+                const code = decodeVirtualKey(dataKey, !!(shiftToggle && shiftToggle.checked));
+                heldByPointer = true;
+                setLiveKey(code);
+                event.preventDefault();
+            });
+            window.addEventListener("pointerup", clearPointerKey);
+            window.addEventListener("pointercancel", clearPointerKey);
+        }
+        window.addEventListener("keydown", (event) => {
+            if (halted || event.ctrlKey || event.metaKey || event.altKey) return;
+            const tag = event.target instanceof Element ? event.target.tagName : "";
+            if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+            let code = null;
+            if (event.key === "Enter") code = 10;
+            else if (event.key === "Backspace") code = 8;
+            else if (event.key === "Tab") code = 9;
+            else if (event.key === "Escape") code = 27;
+            else if (event.key.length === 1) {
+                const cp = event.key.charCodeAt(0);
+                if (cp >= 32 && cp <= 126) code = cp;
+            }
+            if (code == null) return;
+            heldByKey = true;
+            setLiveKey(code);
+            event.preventDefault();
+        });
+        window.addEventListener("keyup", () => {
+            if (!heldByKey) return;
+            heldByKey = false;
+            if (!heldByPointer) setLiveKey(null);
+        });
+        window.addEventListener("blur", () => {
+            heldByPointer = false;
+            heldByKey = false;
+            setLiveKey(null);
+        });
+    }
+
     clkEl.style.setProperty("--clk", "0", "important");
     scrollScreenToBottom();
+    initializeJsKeyboard();
     scheduleAnimation();
 })();
 </script>

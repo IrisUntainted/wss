@@ -6,8 +6,8 @@ use crate::ast::{BinOp, RelOp, UnOp};
 use crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES;
 use crate::ir::{BasicBlock, BlockId, Inst, IrNode, Terminator};
 use crate::ir8::{
-    BasicBlock8, BoolNary8, BuiltinId, CallTarget, Cmp32Op, Inst8, Inst8Kind, Ir8Program,
-    PC_STRIDE, Pc, Terminator8, TrapCode, VREG_START, Val8, ValueWords, Word,
+    BasicBlock8, BoolNary8, BuiltinId, CallTarget, Cmp32Op, Inst8, Inst8Kind, Ir8Program, Pc,
+    Terminator8, TrapCode, VREG_START, Val8, ValueWords, Word,
 };
 use crate::module::{ConstInit, IrFuncBody, IrModule};
 
@@ -98,6 +98,7 @@ struct Lower8Context<'a> {
     allocs: &'a [FuncAlloc],
     global_words: &'a [Vec<u32>],
     js_coprocessor: bool,
+    memory_end: u32,
 }
 
 fn lower_word_lane32_op(
@@ -742,13 +743,12 @@ pub fn lower8_module_with_config(
     config: Lower8Config,
 ) -> anyhow::Result<Ir8Program> {
     let total_func_slots = module.bodies().len();
-    let max_func_slots = usize::from(u16::MAX / PC_STRIDE) + 1;
+    let max_func_slots = usize::from(u16::MAX) + 1;
     anyhow::ensure!(
         total_func_slots <= max_func_slots,
-        "module needs {} function PC slot(s), but only {} fit in the u16 PC space with PC_STRIDE {}",
+        "module needs {} function PC slot(s), but only {} fit in the u16 PC space",
         total_func_slots,
         max_func_slots,
-        PC_STRIDE
     );
 
     let entry_func_id = module.entry_export().context("no '_start' export")? as usize;
@@ -765,22 +765,26 @@ pub fn lower8_module_with_config(
         allocs: &allocs,
         global_words: &global_words,
         js_coprocessor: config.js_coprocessor,
+        memory_end,
     };
 
+    let mut next_blk_pc = total_func_slots as u32;
     for (func_id, body) in module.bodies().iter().enumerate() {
         let is_entry = func_id == entry_func_id;
         let local_vregs = allocs[func_id].local_vregs.clone();
 
-        let (blocks, entry_pc, num_locals, new_counter) = lower_function(
+        let (blocks, entry_pc, num_locals, new_counter, new_blk_pc) = lower_function(
             &lower_ctx,
             body.as_ref(),
             func_id as u32,
             is_entry,
             local_vregs,
             vreg_counter,
+            next_blk_pc,
         )?;
 
         vreg_counter = new_counter;
+        next_blk_pc = new_blk_pc;
         func_blocks.push(blocks);
         func_entries.push(entry_pc);
         func_num_locals.push(num_locals);
@@ -806,11 +810,12 @@ fn lower_function(
     is_entry: bool,
     local_vregs: Vec<ValueWords>,
     vreg_start: u16,
-) -> anyhow::Result<(Vec<BasicBlock8>, Pc, u32, u16)> {
+    next_blk_pc: u32,
+) -> anyhow::Result<(Vec<BasicBlock8>, Pc, u32, u16, u32)> {
     let body = match body {
         Some(b) => b,
         None => {
-            return Ok((Vec::new(), Pc::new(0), 0, vreg_start));
+            return Ok((Vec::new(), Pc::new(0), 0, vreg_start, next_blk_pc));
         }
     };
 
@@ -818,7 +823,7 @@ fn lower_function(
         .iter()
         .map(|value| u32::from(value.word_count()))
         .sum();
-    let mut b = FuncBuilder::new(func_id, is_entry, vreg_start, local_vregs);
+    let mut b = FuncBuilder::new(func_id, is_entry, vreg_start, local_vregs, next_blk_pc);
 
     let live_after_by_block = compute_live_after_by_block(body);
     let local_live_after_by_block = compute_local_live_after_by_block(body);
@@ -848,11 +853,13 @@ fn lower_function(
     }
 
     let vreg_end = b.vreg_counter;
+    let blk_pc_end = b.next_blk_pc;
     Ok((
         b.blocks,
-        Pc::new(func_id as u16 * PC_STRIDE),
+        Pc::new(func_id as u16),
         num_locals,
         vreg_end,
+        blk_pc_end,
     ))
 }
 
@@ -1018,7 +1025,7 @@ mod tests {
             .count()
     }
 
-    fn collect_mem_ops(blocks: &[BasicBlock8], is_store: bool) -> Vec<(u16, u8)> {
+    fn collect_mem_ops(blocks: &[BasicBlock8], is_store: bool) -> Vec<(u32, u8)> {
         blocks
             .iter()
             .flat_map(|bb| bb.insts.iter())
@@ -1077,16 +1084,26 @@ mod tests {
     }
 
     #[test]
-    fn lower8_rejects_modules_that_exceed_function_pc_space() {
+    fn lower8_supports_more_than_66_functions_with_dense_pcs() {
         let sig = mk_sig(&[], &[ValType::I32]);
         let b = mk_body(vec![], mk_trivial_main_block());
-        let mut module = mk_module_with(|m| {
+        let module = mk_module_with(|m| {
             m.set_entry_export(Some(0));
-            set_ir_functions(m, (0..67).map(|_| (sig.clone(), b.clone())).collect());
+            set_ir_functions(m, (0..100).map(|_| (sig.clone(), b.clone())).collect());
         });
-        assert_lower8_error_contains(&module, 65536, "function PC slot");
-        module.set_entry_export(Some(66));
-        assert_lower8_error_contains(&module, 65536, "function PC slot");
+        let mut program = lower8_module(&module, 65536).expect("100 functions should lower");
+        assert_eq!(program.func_entries.len(), 100);
+        crate::schedule::schedule(&mut program).expect("100 functions should schedule");
+        assert!(program.cycles.len() >= 100);
+        assert!(
+            program
+                .cycles
+                .iter()
+                .enumerate()
+                .all(|(i, c)| c.pc.index() == i as u16)
+        );
+        assert_eq!(program.func_entries[0], Pc::new(0));
+        assert!(program.func_entries[99].index() < program.cycles.len() as u16);
     }
 
     #[test]
@@ -1122,23 +1139,26 @@ mod tests {
     }
 
     #[test]
-    fn lower8_reject_memory_cap_above_16bit_address_space_limit() {
+    fn lower8_reject_memory_cap_above_address_space_limit() {
         let module = mk_single_main_module(mk_trivial_main_block());
         assert_lower8_error_contains(
             &module,
             crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES + 1,
-            "runtime memory limit 65537 exceeds 16-bit address space limit 65536",
+            &format!(
+                "runtime memory limit {} exceeds",
+                crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES + 1
+            ),
         );
     }
 
     #[test]
-    fn lower8_reject_memory_larger_than_16bit_addressing() {
+    fn lower8_reject_memory_larger_than_addressing_limit() {
         let mut module = mk_single_main_module(mk_trivial_main_block());
-        module.set_num_pages(2);
+        module.set_num_pages(u64::from(crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES / 65536) + 1);
         assert_lower8_error_contains(
             &module,
-            65536,
-            "linear memory too large for 16-bit addressing (131072 bytes)",
+            crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES,
+            "linear memory too large",
         );
     }
 
@@ -1168,7 +1188,7 @@ mod tests {
         assert_lower8_error_contains(
             &module,
             65536,
-            "load offset 0x12345678 exceeds 16-bit address space",
+            "load offset 0x12345678 exceeds addressable memory space",
         );
     }
 
@@ -1178,14 +1198,14 @@ mod tests {
             vec![
                 Inst::I32Const(0),
                 Inst::I32Const(0),
-                st(16, u16::MAX as u32, 0, 1),
+                st(16, crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES - 1, 0, 1),
             ],
             ret(0),
         ));
         assert_lower8_error_contains(
             &module,
-            65536,
-            "store offset 0xffff exceeds 16-bit address space for 2-byte access",
+            crate::constants::MAX_ADDRESSABLE_MEMORY_BYTES,
+            "exceeds addressable memory space for 2-byte access",
         );
     }
 

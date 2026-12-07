@@ -108,6 +108,9 @@ impl Word {
     pub fn lo16(self) -> Addr {
         Addr::new(self.b0, self.b1)
     }
+    pub fn lo24(self) -> Addr {
+        Addr::new24(self.b0, self.b1, self.b2)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -154,20 +157,33 @@ impl ValueWords {
 pub struct Addr {
     pub lo: Val8,
     pub hi: Val8,
+    pub b2: Val8,
 }
 
 impl Addr {
     pub fn new(lo: Val8, hi: Val8) -> Self {
-        Self { lo, hi }
+        Self {
+            lo,
+            hi,
+            b2: Val8::imm(0),
+        }
+    }
+
+    pub fn new24(lo: Val8, hi: Val8, b2: Val8) -> Self {
+        Self { lo, hi, b2 }
     }
 
     pub fn uses(self) -> Vec<Val8> {
-        vregs(&[self.lo, self.hi])
+        vregs(&[self.lo, self.hi, self.b2])
     }
 
-    /// The address when both bytes are immediates.
+    /// The address when all address bytes are immediates.
     pub fn imm_value(self) -> Option<u32> {
-        Some(u32::from(self.lo.imm_value()?) + 256 * u32::from(self.hi.imm_value()?))
+        Some(
+            u32::from(self.lo.imm_value()?)
+                + 256 * u32::from(self.hi.imm_value()?)
+                + 65536 * u32::from(self.b2.imm_value()?),
+        )
     }
 }
 
@@ -194,7 +210,6 @@ pub const RET_HI: Word = Word {
 pub const RET_I64: ValueWords = ValueWords::two(RET_LO, RET_HI);
 
 pub const VREG_START: u16 = 8;
-pub const PC_STRIDE: u16 = 1_000;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -401,8 +416,10 @@ impl Inst8 {
             | Inst8Kind::Sub32Borrow { lhs, rhs } => word_pair_uses(*lhs, *rhs, 3),
             Inst8Kind::BoolAnd(op) | Inst8Kind::BoolOr(op) => op.regs(),
             Inst8Kind::Sel(c, l, r) => vregs(&[*l, *r, *c]),
-            Inst8Kind::LoadMem { addr, .. } | Inst8Kind::MemInc32 { addr, .. } => addr.uses(),
-            Inst8Kind::StoreMem { addr, val, .. } => vregs(&[addr.lo, addr.hi, *val]),
+            Inst8Kind::LoadMem { addr, .. }
+            | Inst8Kind::MemInc32 { addr, .. }
+            | Inst8Kind::RomReadByte { idx: addr, .. } => addr.uses(),
+            Inst8Kind::StoreMem { addr, val, .. } => vregs(&[addr.lo, addr.hi, addr.b2, *val]),
         }
     }
     pub fn defs(&self) -> Vec<Val8> {
@@ -498,12 +515,12 @@ pub enum Inst8Kind {
     },
 
     LoadMem {
-        base: u16,
+        base: u32,
         addr: Addr,
         lane: u8,
     },
     StoreMem {
-        base: u16,
+        base: u32,
         addr: Addr,
         lane: u8,
         val: Val8,
@@ -512,11 +529,16 @@ pub enum Inst8Kind {
     /// `addr`: the new value is computed from the memory cells themselves,
     /// so no load lookup or intermediate registers are needed.
     MemInc32 {
-        base: u16,
+        base: u32,
         addr: Addr,
         delta: u32,
     },
 
+    /// Read byte `lane` (0..4) of 32-bit ROM word `idx` from the CSS ROM LUT.
+    RomReadByte {
+        idx: Addr,
+        lane: u8,
+    },
     /// Key read: the held key's byte. When none is held, a blocking read
     /// stalls the cycle; a non-blocking one yields 0xff.
     Getchar {

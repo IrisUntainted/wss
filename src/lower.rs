@@ -212,6 +212,7 @@ fn remap_inst_refs(inst: &mut Inst, remap: &HashMap<IrNode, IrNode>) -> anyhow::
         | Inst::GlobalSet(_, v)
         | Inst::Unary { val: v, .. }
         | Inst::Putchar(v)
+        | Inst::RomRead(v)
         | Inst::Load { addr: v, .. }
         | Inst::ExcPayloadSet(v) => remap_ref(v, remap)?,
         Inst::Binary { lhs: l, rhs: r, .. }
@@ -464,6 +465,7 @@ fn lower_node(node: &Node, ctx: &mut LowerCtx, ref_map: &[IrNode]) -> anyhow::Re
                 HostFn::Getchar => Inst::Getchar { blocking: true },
                 HostFn::TryGetchar => Inst::Getchar { blocking: false },
                 HostFn::Rand => Inst::Random,
+                HostFn::RomRead => Inst::RomRead(r(args[0])),
             });
             if let Some(inst) = host_inst {
                 ctx.builder.push(inst);

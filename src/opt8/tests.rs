@@ -26,7 +26,7 @@ fn v(kind: Inst8Kind) -> Inst8 {
 fn cp(dst: u16, src: Val8) -> Inst8 {
     i(dst, Inst8Kind::Copy(src))
 }
-fn st(base: u16, addr: Addr, lane: u8, val: Val8) -> Inst8 {
+fn st(base: u32, addr: Addr, lane: u8, val: Val8) -> Inst8 {
     v(Inst8Kind::StoreMem {
         base,
         addr,
@@ -34,7 +34,7 @@ fn st(base: u16, addr: Addr, lane: u8, val: Val8) -> Inst8 {
         val,
     })
 }
-fn ld(dst: u16, base: u16, addr: Addr, lane: u8) -> Inst8 {
+fn ld(dst: u16, base: u32, addr: Addr, lane: u8) -> Inst8 {
     i(dst, Inst8Kind::LoadMem { base, addr, lane })
 }
 fn bb(id: u16, insts: Vec<Inst8>, terminator: Terminator8) -> BasicBlock8 {
@@ -1194,7 +1194,7 @@ fn opt8_unroll_printf_loop_handles_addr_with_static_offset() {
     assert!(super::unroll_printf_loop(&mut prog));
 
     let body = &prog.func_blocks[0][0].insts;
-    let load_bases: Vec<u16> = body
+    let load_bases: Vec<u32> = body
         .iter()
         .filter_map(|x| match x.kind {
             Inst8Kind::LoadMem { base, .. } => Some(base),

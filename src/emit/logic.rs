@@ -174,6 +174,17 @@ impl<'a> Emitter<'a> {
         Some((e, false))
     }
 
+    fn is_trivial_temp_expr(expr: &str) -> bool {
+        let s = expr.trim();
+        if s.parse::<i64>().is_ok() {
+            return true;
+        }
+        if let Some(inner) = s.strip_prefix("var(").and_then(|r| r.strip_suffix(')')) {
+            return !inner.contains('(') && !inner.contains(',');
+        }
+        false
+    }
+
     pub(super) fn emit_logic(&self, out: &mut String) {
         let nr = self.program.num_vregs as usize;
         let mut r_arms = vec![String::new(); nr];
@@ -214,25 +225,51 @@ impl<'a> Emitter<'a> {
         let mut csr_par_arms = vec![String::new(); self.max_cs_read_slots];
         let mut csr_ok_arms = vec![String::new(); self.max_cs_read_slots];
         let mut mb_arms = vec![String::new(); self.max_mem_addr_slots];
+        let mut romv_arms = vec![String::new(); self.max_rom_slots];
+        let mut t_arms = vec![String::new(); self.max_cycle_temps];
+        let mut jml_n_arms = String::new();
+        let mut jmla_arms = vec![String::new(); self.max_js_load_slots];
+        let mut jms_n_arms = String::new();
+        let mut jmsa_arms = vec![String::new(); self.max_js_store_slots];
+        let mut jmsv_arms = vec![String::new(); self.max_js_store_slots];
+        let mut jrom_n_arms = String::new();
+        let mut jroma_arms = vec![String::new(); self.max_rom_slots];
 
         let global_bool_regs = Self::collect_bool_regs(self.program);
 
-        for cycle in &self.program.cycles {
+        for (cycle_idx, cycle) in self.program.cycles.iter().enumerate() {
             let pc = cycle.pc.index();
             if Some(pc) == self.skipped_entry {
                 continue;
             }
             let mut reg_now = HashMap::new();
             let mut bool_regs = global_bool_regs.clone();
+            let mut next_temp: usize = 0;
+            let mut written_so_far: std::collections::HashSet<Val8> =
+                std::collections::HashSet::new();
             let mut addr_counts: HashMap<crate::ir8::Addr, usize> = HashMap::new();
             for op in &cycle.ops {
                 if let Inst8Kind::LoadMem { addr, .. } | Inst8Kind::StoreMem { addr, .. } = op.kind
+                    && (!self.fast_pc
+                        || (!written_so_far.contains(&addr.lo)
+                            && !written_so_far.contains(&addr.hi)
+                            && !written_so_far.contains(&addr.b2)))
                 {
                     *addr_counts.entry(addr).or_insert(0) += 1;
+                }
+                if self.fast_pc
+                    && let Some(dst) = op.dst
+                {
+                    written_so_far.insert(dst);
                 }
             }
             let mut addr_slot: HashMap<crate::ir8::Addr, usize> = HashMap::new();
             let mut next_addr_slot: usize = 0;
+            let mut rom_slot: HashMap<crate::ir8::Addr, usize> = HashMap::new();
+            let mut next_rom_slot: usize = 0;
+            let mut js_load_slot: HashMap<String, usize> = HashMap::new();
+            let mut next_js_load_slot: usize = 0;
+            let mut next_js_store_slot: usize = 0;
             let mut global_sets = HashMap::new();
             let mut mem_stores_raw = Vec::new();
             let mut mem_reads = Vec::new();
@@ -271,10 +308,53 @@ impl<'a> Emitter<'a> {
                         global_sets.insert((*global_idx, *lane), Self::val_expr(&reg_now, *val));
                     }
                     Inst8Kind::LoadMem { base, addr, lane } => {
-                        if let Some(dst) = op.dst
-                            && let Some(at) = addr
-                                .imm_value()
-                                .map(|a| a + u32::from(*base) + u32::from(*lane))
+                        if self.js_memory {
+                            if let Some(dst) = op.dst {
+                                let slot = self.assign_addr_slot(
+                                    addr,
+                                    pc,
+                                    &reg_now,
+                                    &addr_counts,
+                                    &mut addr_slot,
+                                    &mut next_addr_slot,
+                                    &mut mb_arms,
+                                );
+                                let (byte_addr, in_bounds) = self.mem_addr_bounds(
+                                    &reg_now,
+                                    addr,
+                                    *base,
+                                    *lane,
+                                    slot,
+                                    &mut trap_mem_parts,
+                                );
+                                let req = if self.mem_trap {
+                                    Self::gated_index_expr(&in_bounds, &byte_addr)
+                                } else {
+                                    byte_addr
+                                };
+                                let ls = if let Some(&s) = js_load_slot.get(&req) {
+                                    s
+                                } else {
+                                    let s = next_js_load_slot;
+                                    next_js_load_slot += 1;
+                                    js_load_slot.insert(req.clone(), s);
+                                    Self::push_arm(&mut jmla_arms[s], pc, &req);
+                                    s
+                                };
+                                let v = format!("var(--jmlv{ls})");
+                                let e = if self.mem_trap {
+                                    Self::sel_expr(
+                                        &in_bounds,
+                                        &v,
+                                        &format!("var(--_1r{})", dst.expect_vreg()),
+                                    )
+                                } else {
+                                    v
+                                };
+                                reg_now.insert(dst.expect_vreg(), e);
+                            }
+                        } else if let Some(dst) = op.dst
+                            && let Some(at) = addr.imm_value().map(|a| a + *base + u32::from(*lane))
                             && let Some(byte) = self.const_load_expr(at)
                         {
                             // Fixed address: read the cell directly, no
@@ -337,13 +417,75 @@ impl<'a> Emitter<'a> {
                             slot,
                             &mut trap_mem_parts,
                         );
-                        mem_stores_raw.push(MemStoreByte {
-                            cell: format!("--mhalf({byte_addr})"),
-                            parity: format!("--mpar({byte_addr})"),
-                            addr: byte_addr,
-                            val: Self::fold_mod(&Self::val_expr(&reg_now, *val), 256),
-                            ok: in_bounds,
-                        });
+                        let v = Self::fold_mod(&Self::val_expr(&reg_now, *val), 256);
+                        if self.js_memory {
+                            let ss = next_js_store_slot;
+                            next_js_store_slot += 1;
+                            let req = if self.mem_trap {
+                                Self::gated_index_expr(&in_bounds, &byte_addr)
+                            } else {
+                                byte_addr
+                            };
+                            Self::push_arm(&mut jmsa_arms[ss], pc, &req);
+                            Self::push_arm(&mut jmsv_arms[ss], pc, &v);
+                        } else {
+                            mem_stores_raw.push(MemStoreByte {
+                                cell: format!("--mhalf({byte_addr})"),
+                                parity: format!("--mpar({byte_addr})"),
+                                addr: byte_addr,
+                                val: v,
+                                ok: in_bounds,
+                            });
+                        }
+                    }
+                    Inst8Kind::RomReadByte { idx, lane } => {
+                        if let Some(dst) = op.dst {
+                            let expr = if let Some(w) = idx.imm_value() {
+                                let word =
+                                    self.rom_words.get(w as usize).copied().unwrap_or(0) as u32;
+                                ((word >> (8 * u32::from(*lane))) & 0xFF).to_string()
+                            } else {
+                                let rs = if let Some(&s) = rom_slot.get(idx) {
+                                    s
+                                } else {
+                                    let s = next_rom_slot;
+                                    next_rom_slot += 1;
+                                    rom_slot.insert(*idx, s);
+                                    let lo = Self::val_expr(&reg_now, idx.lo);
+                                    let hi = Self::val_expr(&reg_now, idx.hi);
+                                    let b2 = Self::val_expr(&reg_now, idx.b2);
+                                    let idx_expr = Self::byte_addr_expr(&lo, &hi, &b2, 0);
+                                    if self.js_memory {
+                                        Self::push_arm(&mut jroma_arms[s], pc, idx_expr);
+                                    } else {
+                                        Self::push_arm(
+                                            &mut romv_arms[s],
+                                            pc,
+                                            format!("--rom_read({idx_expr})"),
+                                        );
+                                    }
+                                    s
+                                };
+                                if self.js_memory {
+                                    format!("var(--jromv{rs}_{lane})")
+                                } else {
+                                    match lane {
+                                        0 => format!("mod(var(--romv{rs}), 256)"),
+                                        1 => format!(
+                                            "mod(round(down, calc(var(--romv{rs}) / 256)), 256)"
+                                        ),
+                                        2 => format!(
+                                            "mod(round(down, calc(var(--romv{rs}) / 65536)), 256)"
+                                        ),
+                                        3 => format!(
+                                            "mod(round(down, calc(var(--romv{rs}) / 16777216)), 256)"
+                                        ),
+                                        _ => "0".to_string(),
+                                    }
+                                }
+                            };
+                            reg_now.insert(dst.expect_vreg(), expr);
+                        }
                     }
                     Inst8Kind::MemInc32 { base, addr, delta } => {
                         let slot = self.assign_addr_slot(
@@ -481,6 +623,19 @@ impl<'a> Emitter<'a> {
                     }
                     _ => {}
                 }
+                if self.fast_pc
+                    && let Some(dst) = op.dst
+                {
+                    let r = dst.expect_vreg();
+                    if let Some(expr) = reg_now.get(&r)
+                        && !Self::is_trivial_temp_expr(expr)
+                    {
+                        let t = next_temp;
+                        next_temp += 1;
+                        Self::push_arm(&mut t_arms[t], pc, expr);
+                        reg_now.insert(r, format!("var(--t{t})"));
+                    }
+                }
             }
 
             let cop_setup = match &cycle.terminator {
@@ -553,6 +708,9 @@ impl<'a> Emitter<'a> {
             // holds its initial value, so writing that value again is a no-op.
             let at_start = self.entry_runs_once && pc == self.entry_pc;
             for (r, expr) in reg_now {
+                if self.fast_pc && !self.uses_exceptions && !self.live_out[cycle_idx].contains(&r) {
+                    continue;
+                }
                 if at_start && expr.trim() == "0" {
                     continue;
                 }
@@ -599,6 +757,15 @@ impl<'a> Emitter<'a> {
             for (s, mr) in mem_reads.iter().enumerate().take(self.max_mem_read_slots) {
                 Self::push_arm(&mut mr_idx_arms[s], pc, &mr.byte);
                 Self::push_arm(&mut mr_ok_arms[s], pc, &mr.ok);
+            }
+            if next_js_load_slot > 0 {
+                Self::push_arm(&mut jml_n_arms, pc, next_js_load_slot);
+            }
+            if next_js_store_slot > 0 {
+                Self::push_arm(&mut jms_n_arms, pc, next_js_store_slot);
+            }
+            if self.js_memory && next_rom_slot > 0 {
+                Self::push_arm(&mut jrom_n_arms, pc, next_rom_slot);
             }
 
             if self.uses_callstack() {
@@ -762,6 +929,37 @@ impl<'a> Emitter<'a> {
         for (s, arms) in mb_arms.iter().enumerate() {
             Self::emit_if_or_fallback(out, &format!("--mb{s}"), arms, "0");
         }
+        if !self.js_memory {
+            for (s, arms) in romv_arms.iter().enumerate() {
+                Self::emit_if_or_fallback(out, &format!("--romv{s}"), arms, "0");
+            }
+        }
+        for (s, arms) in t_arms.iter().enumerate() {
+            Self::emit_if_or_fallback(out, &format!("--t{s}"), arms, "0");
+        }
+        if self.js_memory {
+            if self.max_js_load_slots > 0 {
+                Self::emit_if_or_fallback(out, "--jml_n", &jml_n_arms, "0");
+                for (s, arms) in jmla_arms.iter().enumerate() {
+                    Self::emit_if_or_fallback(out, &format!("--jmla{s}"), arms, "-1");
+                }
+            }
+            if self.max_js_store_slots > 0 {
+                Self::emit_if_or_fallback(out, "--jms_n", &jms_n_arms, "0");
+                for (s, arms) in jmsa_arms.iter().enumerate() {
+                    Self::emit_if_or_fallback(out, &format!("--jmsa{s}"), arms, "-1");
+                }
+                for (s, arms) in jmsv_arms.iter().enumerate() {
+                    Self::emit_if_or_fallback(out, &format!("--jmsv{s}"), arms, "0");
+                }
+            }
+            if self.max_rom_slots > 0 {
+                Self::emit_if_or_fallback(out, "--jrom_n", &jrom_n_arms, "0");
+                for (s, arms) in jroma_arms.iter().enumerate() {
+                    Self::emit_if_or_fallback(out, &format!("--jroma{s}"), arms, "-1");
+                }
+            }
+        }
 
         if self.js_coprocessor {
             Self::emit_if_or_fallback(out, "--cop_op", &cop_op_arms, &COP_OP_NONE.to_string());
@@ -923,15 +1121,20 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 CallTarget::Pc(callee_pc) => {
-                    for (src, dst) in args.iter().zip(callee_arg_vregs.iter()) {
-                        for (s, d) in [
-                            (src.b0, dst.b0),
-                            (src.b1, dst.b1),
-                            (src.b2, dst.b2),
-                            (src.b3, dst.b3),
-                        ] {
-                            reg_now.insert(d.expect_vreg(), Self::val_expr(reg_now, s));
-                        }
+                    let copies: Vec<(u16, String)> = args
+                        .iter()
+                        .zip(callee_arg_vregs.iter())
+                        .flat_map(|(src, dst)| {
+                            [
+                                (dst.b0.expect_vreg(), Self::val_expr(reg_now, src.b0)),
+                                (dst.b1.expect_vreg(), Self::val_expr(reg_now, src.b1)),
+                                (dst.b2.expect_vreg(), Self::val_expr(reg_now, src.b2)),
+                                (dst.b3.expect_vreg(), Self::val_expr(reg_now, src.b3)),
+                            ]
+                        })
+                        .collect();
+                    for (d, expr) in copies {
+                        reg_now.insert(d, expr);
                     }
                     TermResult {
                         pc_expr: format!("{}", callee_pc.index()),
@@ -1363,27 +1566,46 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn byte_addr_expr(lo: &str, hi: &str, b2: &str, imm: u32) -> String {
+        if b2 == "0" {
+            return Self::byte_pair_expr(lo, hi, imm);
+        }
+        let mut terms = Vec::with_capacity(4);
+        if lo != "0" {
+            terms.push(lo.to_string());
+        }
+        if hi != "0" {
+            terms.push(format!("{} * 256", Self::paren_if_needed(hi)));
+        }
+        terms.push(format!("{} * 65536", Self::paren_if_needed(b2)));
+        if imm != 0 {
+            terms.push(imm.to_string());
+        }
+        Self::fold_add(terms)
+    }
+
     fn mem_addr_bounds(
         &self,
         reg_now: &HashMap<u16, String>,
         addr: &crate::ir8::Addr,
-        base: u16,
+        base: u32,
         lane: u8,
         slot: Option<usize>,
         trap_parts: &mut Vec<String>,
     ) -> (String, String) {
-        let imm = (base as u32) + (lane as u32);
+        let imm = base + (lane as u32);
         let lo = Self::val_expr(reg_now, addr.lo);
         let hi = Self::val_expr(reg_now, addr.hi);
+        let b2 = Self::val_expr(reg_now, addr.b2);
         let byte_addr = match slot {
             Some(s) => Self::fold_add(vec![format!("var(--mb{})", s), imm.to_string()]),
-            None => Self::byte_pair_expr(&lo, &hi, imm),
+            None => Self::byte_addr_expr(&lo, &hi, &b2, imm),
         };
         // `lo` is a byte, so `lo + 256 * hi + imm < end` reduces to a test on
-        // `hi` alone whenever `end - imm` is a multiple of 256.
+        // `hi` alone whenever `b2 == 0` and `end - imm` is a multiple of 256.
         let end = self.memory_end;
         let (in_bounds, trap) = match end.checked_sub(imm) {
-            Some(k) if k % 256 == 0 => {
+            Some(k) if addr.b2 == Val8::imm(0) && k % 256 == 0 => {
                 let m = (k / 256).to_string();
                 (Self::lt_expr(&hi, &m), Self::ge_expr(&hi, &m))
             }
@@ -1421,7 +1643,8 @@ impl<'a> Emitter<'a> {
         addr_slot.insert(*addr, s);
         let lo = Self::val_expr(reg_now, addr.lo);
         let hi = Self::val_expr(reg_now, addr.hi);
-        Self::push_arm(&mut mb_arms[s], pc, Self::byte_pair_expr(&lo, &hi, 0));
+        let b2 = Self::val_expr(reg_now, addr.b2);
+        Self::push_arm(&mut mb_arms[s], pc, Self::byte_addr_expr(&lo, &hi, &b2, 0));
         Some(s)
     }
 

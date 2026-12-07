@@ -68,10 +68,16 @@ impl<'a> Emitter<'a> {
         // in the same recalc that merges this cycle's stores, so a load
         // would see them. Increments read the same stage, which also keeps
         // their merge free of a dependency cycle.
-        let mem_reads = (0..self.mem_names.len())
-            .map(|i| (i, self.mem_prev_expr(i)))
-            .collect::<Vec<_>>();
-        Self::emit_chunked_read_function(out, "--read_m16", &mem_reads);
+        if !self.js_memory {
+            let mem_reads = (0..self.mem_names.len())
+                .map(|i| (i, self.mem_prev_expr(i)))
+                .collect::<Vec<_>>();
+            Self::emit_chunked_read_function(out, "--read_m16", &mem_reads);
+        }
+
+        if self.uses_rom && !self.js_memory {
+            self.emit_rom_lut(out);
+        }
 
         if self.uses_callstack() {
             let cs_reads = (0..self.cs_names.len())
@@ -125,7 +131,7 @@ impl<'a> Emitter<'a> {
         }
         out.push_str("else: #222); display: block; flex: 0 0 auto; }\n");
 
-        if !codes.is_empty() {
+        if !codes.is_empty() && !self.fast_pc {
             let cond = codes
                 .iter()
                 .map(|code| format!("style(--pc: {})", code.pc()))
@@ -147,7 +153,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_i2char(&self, out: &mut String) {
-        out.push_str("@function --i2char(--i <integer>) returns <string> { result: if(");
+        out.push_str("@function --i2char_u(--i) { result: if(");
         out.push_str("style(--i: -1): \"\"; style(--i: 8): \"\"; style(--i: 9): \"    \"; style(--i: 10): \"\\a \"; ");
         for code in 32u8..=126u8 {
             let lit = match code as char {
@@ -158,14 +164,16 @@ impl<'a> Emitter<'a> {
             let _ = write!(out, "style(--i: {}): \"{}\"; ", code, lit);
         }
         out.push_str("else: \"?\"); }\n");
+        out.push_str("@function --i2char(--i <integer>) { result: --i2char_u(var(--i)); }\n");
     }
 
     fn emit_hex_digit(&self, out: &mut String) {
-        out.push_str("@function --hex(--i <integer>) returns <string> { result: if(");
+        out.push_str("@function --hex_u(--i) { result: if(");
         for v in 0..=15u8 {
             let _ = write!(out, "style(--i: {}): \"{:x}\"; ", v, v);
         }
         out.push_str("else: \"0\"); }\n");
+        out.push_str("@function --hex(--i <integer>) { result: --hex_u(var(--i)); }\n");
     }
 
     pub(super) fn shadow_name(stage: u8, base: &str) -> String {
@@ -284,11 +292,7 @@ impl<'a> Emitter<'a> {
         }
         for chunk_idx in &live_idx {
             let chunk_reads = chunked[*chunk_idx];
-            let _ = write!(
-                out,
-                "@function {}_{}(--i <integer>) returns <integer> {{ result: if(",
-                func, chunk_idx
-            );
+            let _ = write!(out, "@function {}_{}(--i) {{ result: if(", func, chunk_idx);
             Self::emit_grouped_style_arms(out, chunk_reads);
             out.push_str("else: 0); }\n");
         }
@@ -299,6 +303,73 @@ impl<'a> Emitter<'a> {
             let _ = write!(out, "style(--c: {chunk}): {func}_{chunk}(var(--i)); ");
         }
         out.push_str("else: 0); }\n");
+    }
+
+    /// Emits a 3-level untyped `@function` ROM lookup table (`32 × 32` inner
+    /// tree = 1024 words per L1 bucket) returning signed 32-bit integer words.
+    /// All-zero leaves and buckets are omitted (falling back to `else: 0`).
+    fn emit_rom_lut(&self, out: &mut String) {
+        const L2_SIZE: usize = 32;
+        const L1_SIZE: usize = 32;
+        const L1_STRIDE: usize = L1_SIZE * L2_SIZE;
+
+        let mut live_hi: Vec<usize> = Vec::new();
+        for (hi, hi_chunk) in self.rom_words.chunks(L1_STRIDE).enumerate() {
+            let mut live_mid: Vec<usize> = Vec::new();
+            for (mid, mid_chunk) in hi_chunk.chunks(L2_SIZE).enumerate() {
+                if mid_chunk.iter().all(|&w| w == 0) {
+                    continue;
+                }
+                let mut order: Vec<i32> = Vec::new();
+                let mut by_val: HashMap<i32, Vec<usize>> = HashMap::new();
+                for (lo, &w) in mid_chunk.iter().enumerate() {
+                    if w == 0 {
+                        continue;
+                    }
+                    if !by_val.contains_key(&w) {
+                        order.push(w);
+                    }
+                    by_val.entry(w).or_default().push(lo);
+                }
+                let _ = write!(out, "@function --rom_l2_{hi}_{mid}(--l) {{ result: if(");
+                for val in order {
+                    let idxs = &by_val[&val];
+                    for (k, lo) in idxs.iter().enumerate() {
+                        if k != 0 {
+                            out.push_str(" or ");
+                        }
+                        let _ = write!(out, "style(--l: {lo})");
+                    }
+                    let _ = write!(out, ": {val}; ");
+                }
+                out.push_str("else: 0); }\n");
+                live_mid.push(mid);
+            }
+            if !live_mid.is_empty() {
+                let _ = write!(out, "@function --rom_l1_{hi}(--m, --l) {{ result: if(");
+                for mid in live_mid {
+                    let _ = write!(out, "style(--m: {mid}): --rom_l2_{hi}_{mid}(var(--l)); ");
+                }
+                out.push_str("else: 0); }\n");
+                live_hi.push(hi);
+            }
+        }
+
+        if live_hi.is_empty() {
+            out.push_str("@function --rom_read(--i <integer>) { result: 0; }\n");
+            return;
+        }
+        out.push_str("@function --rom_l0(--h, --m, --l) { result: if(");
+        for hi in live_hi {
+            let _ = write!(out, "style(--h: {hi}): --rom_l1_{hi}(var(--m), var(--l)); ");
+        }
+        out.push_str("else: 0); }\n");
+        out.push_str(
+            "@function --rom_d(--h <integer>, --m <integer>, --l <integer>) { result: --rom_l0(var(--h), var(--m), var(--l)); }\n",
+        );
+        out.push_str(
+            "@function --rom_read(--i <integer>) { result: --rom_d(round(down, calc(var(--i) / 1024)), mod(round(down, calc(var(--i) / 32)), 32), mod(var(--i), 32)); }\n",
+        );
     }
 
     pub(super) fn emit_chunked_shadow(
@@ -429,7 +500,7 @@ impl<'a> Emitter<'a> {
                 }
                 let name = Self::shadow_name(0, &names[i / 2]);
                 let half = if i % 2 == 0 { "--mlo" } else { "--mhi" };
-                let byte = format!("{}(var({}))", half, name);
+                let byte = format!("{}(var({}, 0))", half, name);
                 format!("{}px {}px {}", x, y, Self::vis_gray(&byte))
             })
             .collect()
@@ -950,12 +1021,8 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        let _ = props;
         for (chain, name) in &groups {
-            let _ = writeln!(
-                props,
-                "@property {} {{ syntax: \"<integer>\"; initial-value: 0; inherits: true; }}",
-                name
-            );
             let _ = writeln!(init_arms, " {}: if({}: 1; else: 0);", name, chain);
             *logic = logic.replace(chain, &format!("style({}: 1)", name));
         }

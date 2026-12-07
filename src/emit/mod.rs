@@ -33,6 +33,15 @@ const SUPPORT_PLACEHOLDER: &str = "/*__WSS_SUPPORT__*/";
 const TERMINAL_PCS_PLACEHOLDER: &str = "/*__WSS_TERMINAL_PCS__*/";
 const DEBUGGER_CYCLES_PLACEHOLDER: &str = "/*__WSS_DEBUGGER_CYCLES__*/";
 const MLOAD_READ_PLACEHOLDER: &str = "/*__WSS_MLOAD_READ__*/";
+const JS_MEM_SIZE_PLACEHOLDER: &str = "/*__WSS_JS_MEM_SIZE__*/";
+const JS_MEM_INIT_B64_PLACEHOLDER: &str = "/*__WSS_JS_MEM_INIT_B64__*/";
+const JS_ROM_B64_PLACEHOLDER: &str = "/*__WSS_JS_ROM_B64__*/";
+const JS_X86_REGS_ADDR_PLACEHOLDER: &str = "/*__WSS_JS_X86_REGS_ADDR__*/";
+const PC_RULES_PLACEHOLDER: &str = "/*__WSS_PC_RULES__*/";
+const TERMINAL_ID_PLACEHOLDER: &str = "/*__WSS_TERMINAL_ID__*/";
+const ENTRY_PC_PLACEHOLDER: &str = "/*__WSS_ENTRY_PC__*/";
+const P2_PCS_PLACEHOLDER: &str = "/*__WSS_P2_PCS__*/";
+const KB_READ_PCS_PLACEHOLDER: &str = "/*__WSS_KB_READ_PCS__*/";
 const READ_LOOKUP_CHUNK: usize = 32;
 const VIS_SHADOW_CHUNK: usize = 8;
 const VIS_COLS: usize = 128;
@@ -42,17 +51,21 @@ const COP_OP_NONE: u8 = 0;
 // TODO(i64): exit-code display currently formats return values as 32-bit hex words.
 pub(super) const DEFAULT_RA_DISPLAY: &str = "0x00000000";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmitConfig {
     memory_bytes_cap: u32,
     callstack_slots_cap: usize,
     js_clock: bool,
     js_coprocessor: bool,
+    js_memory: bool,
+    js_x86_regs_addr: Option<u32>,
+    fast_pc: bool,
     js_clock_debugger: bool,
     visualizers: bool,
     mem_trap: bool,
     cs_trap: bool,
     indicators: bool,
+    rom_bytes: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -106,13 +119,41 @@ impl EmitConfig {
             callstack_slots_cap,
             js_clock,
             js_coprocessor,
+            js_memory: false,
+            js_x86_regs_addr: None,
+            fast_pc: false,
             js_clock_debugger,
             visualizers,
             mem_trap,
             cs_trap,
             indicators,
+            rom_bytes: Vec::new(),
         }
         .validate()
+    }
+
+    pub fn with_js_memory(mut self, js_memory: bool) -> anyhow::Result<Self> {
+        self.js_memory = js_memory;
+        self.validate()
+    }
+
+    pub fn with_js_x86_regs_addr(mut self, addr: Option<u32>) -> anyhow::Result<Self> {
+        self.js_x86_regs_addr = addr;
+        self.validate()
+    }
+
+    pub fn with_fast_pc(mut self, fast_pc: bool) -> anyhow::Result<Self> {
+        self.fast_pc = fast_pc;
+        self.validate()
+    }
+
+    pub fn with_rom_bytes(mut self, rom_bytes: Vec<u8>) -> Self {
+        self.rom_bytes = rom_bytes;
+        self
+    }
+
+    pub fn rom_bytes(&self) -> &[u8] {
+        &self.rom_bytes
     }
 
     fn validate(self) -> anyhow::Result<Self> {
@@ -123,6 +164,18 @@ impl EmitConfig {
         anyhow::ensure!(
             !self.js_coprocessor || self.js_clock,
             "js coprocessor requires js clock stepping to be enabled"
+        );
+        anyhow::ensure!(
+            !self.js_memory || self.js_clock,
+            "js memory requires js clock stepping to be enabled"
+        );
+        anyhow::ensure!(
+            self.js_x86_regs_addr.is_none() || self.js_memory,
+            "js x86 registers visualizer requires js memory to be enabled"
+        );
+        anyhow::ensure!(
+            !self.fast_pc || self.js_clock,
+            "fast PC dispatch requires js clock stepping to be enabled"
         );
         anyhow::ensure!(
             !self.js_clock_debugger || self.js_clock,
@@ -137,6 +190,8 @@ impl EmitConfig {
             callstack_slots_cap: usize,
             js_clock: bool,
             js_coprocessor: bool,
+            js_memory: bool,
+            fast_pc: bool,
             js_clock_debugger: bool,
             visualizers: bool,
             mem_trap: bool,
@@ -176,6 +231,7 @@ bitflags! {
         const FN_GE = 1 << 19;
         const FN_INRANGE = 1 << 20;
         const G0_INDICATOR = 1 << 22;
+        const FN_EQ1 = 1 << 23;
     }
 }
 
@@ -263,6 +319,10 @@ struct Emitter<'a> {
     entry_runs_once: bool,
     js_clock: bool,
     js_coprocessor: bool,
+    js_memory: bool,
+    js_mem_visualizer: bool,
+    js_x86_regs_addr: Option<u32>,
+    fast_pc: bool,
     js_clock_debugger: bool,
     mem_trap: bool,
     cs_trap: bool,
@@ -271,6 +331,8 @@ struct Emitter<'a> {
     memory_end: u32,
     mem_names: Vec<String>,
     mem_init: Vec<u16>,
+    rom_words: Vec<i32>,
+    uses_rom: bool,
     cs_names: Vec<String>,
     uses_exceptions: bool,
     uses_exc_payload: bool,
@@ -279,6 +341,11 @@ struct Emitter<'a> {
     max_mem_store_slots: usize,
     max_mem_read_slots: usize,
     max_mem_addr_slots: usize,
+    max_rom_slots: usize,
+    max_cycle_temps: usize,
+    live_out: Vec<std::collections::HashSet<u16>>,
+    max_js_load_slots: usize,
+    max_js_store_slots: usize,
     max_cs_store_slots: usize,
     max_cs_read_slots: usize,
     /// The memory dispatch merge `@function`: built from per-cycle store
@@ -313,16 +380,40 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
     emitter.emit_logic(&mut logic_css);
     emitter.emit_support(&mut support_css);
 
-    let mut group_arms = String::new();
-    Emitter::dedupe_pc_groups(&mut logic_css, &mut props_css, &mut group_arms);
-    logic_css.push_str(&group_arms);
+    if !emitter.fast_pc {
+        let mut group_arms = String::new();
+        Emitter::dedupe_pc_groups(&mut logic_css, &mut props_css, &mut group_arms);
+        logic_css.push_str(&group_arms);
+    }
 
     Emitter::collapse_slot_aliases(&mut logic_css, &mut support_css, &mut props_css);
     inline::inline_slot_indicators(&mut logic_css, &mut support_css);
     inline::fold_value_expressions(&mut logic_css, &mut support_css);
     let mut logic_doc = crate::css::parse_doc(&logic_css);
     let mut support_doc = crate::css::parse_doc(&support_css);
-    let external = inline::build_external_refs(BASE_HTML);
+    let mut external = inline::build_external_refs(BASE_HTML);
+    if emitter.js_memory {
+        for name in ["jml_n", "jms_n"] {
+            *external.entry(name.to_string()).or_insert(0) += 1;
+        }
+        for s in 0..emitter.max_js_load_slots {
+            *external.entry(format!("jmla{s}")).or_insert(0) += 1;
+            *external.entry(format!("jmlv{s}")).or_insert(0) += 1;
+        }
+        for s in 0..emitter.max_js_store_slots {
+            *external.entry(format!("jmsa{s}")).or_insert(0) += 1;
+            *external.entry(format!("jmsv{s}")).or_insert(0) += 1;
+        }
+        if emitter.max_rom_slots > 0 {
+            *external.entry("jrom_n".to_string()).or_insert(0) += 1;
+            for s in 0..emitter.max_rom_slots {
+                *external.entry(format!("jroma{s}")).or_insert(0) += 1;
+                for lane in 0..4u8 {
+                    *external.entry(format!("jromv{s}_{lane}")).or_insert(0) += 1;
+                }
+            }
+        }
+    }
     // The debugger reads every `--r{n}` from JS: keep them all observable.
     let debugger_regs: Vec<String> = if emitter.js_clock_debugger {
         (0..program.num_vregs).map(|r| format!("--r{r}")).collect()
@@ -337,8 +428,32 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
         &debugger_regs,
     );
     inline::eliminate_dead_decls(&mut logic_doc, &mut support_doc, &external);
-    inline::skip_base_pass(&mut logic_doc, &mut support_doc);
-    let logic_css = crate::css::print_doc(&logic_doc);
+    inline::inline_tiny_functions(&mut logic_doc, &mut support_doc, BASE_HTML);
+    let (logic_css, pc_rules_css, p2_pcs) = if emitter.fast_pc {
+        let active_pcs: Vec<u16> = program
+            .cycles
+            .iter()
+            .map(|c| c.pc.index())
+            .filter(|&pc| Some(pc) != emitter.skipped_entry)
+            .collect();
+        inline::lower_to_fast_pc_rules(
+            &mut logic_doc,
+            &mut support_doc,
+            &mut props_css,
+            &active_pcs,
+            emitter.js_memory,
+            emitter.js_coprocessor,
+        )
+    } else {
+        inline::bucket_pc_dispatches(&mut logic_doc, &mut props_css);
+        inline::skip_base_pass(&mut logic_doc, &mut support_doc);
+        let logic_css = if emitter.js_clock && !emitter.js_coprocessor {
+            inline::print_phase_gated_logic(&logic_doc, emitter.js_memory)
+        } else {
+            crate::css::print_doc(&logic_doc)
+        };
+        (logic_css, String::new(), Vec::new())
+    };
     let support_css = crate::css::print_doc(&support_doc);
 
     let terminal_pcs = TrapCode::TERMINAL
@@ -361,18 +476,73 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
             2 * READ_LOOKUP_CHUNK
         )),
     );
+    let js_mem_size = emitter.memory_end.to_string();
+    let js_mem_init_b64 = if emitter.js_memory {
+        let trimmed_end = program
+            .init_bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map_or(0, |i| i + 1);
+        encode_base64(&program.init_bytes[..trimmed_end])
+    } else {
+        String::new()
+    };
+    let js_rom_b64 = if emitter.js_memory && emitter.max_rom_slots > 0 {
+        let trimmed_words = emitter
+            .rom_words
+            .iter()
+            .rposition(|&w| w != 0)
+            .map_or(0, |i| i + 1);
+        let mut rom_bytes = Vec::with_capacity(trimmed_words * 4);
+        for &w in &emitter.rom_words[..trimmed_words] {
+            rom_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        encode_base64(&rom_bytes)
+    } else {
+        String::new()
+    };
+    let terminal_id_attr = String::new();
+    let entry_pc_str = emitter.entry_pc.to_string();
+    let p2_pcs_str = p2_pcs
+        .iter()
+        .map(|pc| pc.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let kb_read_pcs_str = program
+        .cycles
+        .iter()
+        .filter(|c| {
+            c.ops
+                .iter()
+                .any(|op| matches!(op.kind, Inst8Kind::Getchar { .. }))
+        })
+        .map(|c| c.pc.index().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let js_x86_regs_addr_str = emitter
+        .js_x86_regs_addr
+        .map_or_else(|| "0".to_string(), |a| a.to_string());
     let mut html = BASE_HTML.to_string();
     for (ph, rep) in [
         (PROPS_PLACEHOLDER, props_css.as_str()),
         (LOGIC_PLACEHOLDER, logic_css.as_str()),
+        (PC_RULES_PLACEHOLDER, pc_rules_css.as_str()),
+        (TERMINAL_ID_PLACEHOLDER, terminal_id_attr.as_str()),
+        (ENTRY_PC_PLACEHOLDER, entry_pc_str.as_str()),
+        (P2_PCS_PLACEHOLDER, p2_pcs_str.as_str()),
+        (KB_READ_PCS_PLACEHOLDER, kb_read_pcs_str.as_str()),
         (SUPPORT_PLACEHOLDER, support_css.as_str()),
         (TERMINAL_PCS_PLACEHOLDER, &terminal_pcs),
         (DEBUGGER_CYCLES_PLACEHOLDER, &debugger_cycles),
         (MLOAD_READ_PLACEHOLDER, &mload_read),
+        (JS_MEM_SIZE_PLACEHOLDER, &js_mem_size),
+        (JS_MEM_INIT_B64_PLACEHOLDER, &js_mem_init_b64),
+        (JS_ROM_B64_PLACEHOLDER, &js_rom_b64),
+        (JS_X86_REGS_ADDR_PLACEHOLDER, &js_x86_regs_addr_str),
     ] {
         html = render(&html, ph, rep)?;
     }
-    let html = emitter.apply_template_features(html, &[&logic_css, &support_css])?;
+    let html = emitter.apply_template_features(html, &[&logic_css, &pc_rules_css, &support_css])?;
     Ok(map_style_bodies(&html, compact_css_run))
 }
 
@@ -525,7 +695,7 @@ impl<'a> Emitter<'a> {
             .func_entries
             .get(program.entry_func as usize)
             .map(|p| p.index())
-            .unwrap_or((program.entry_func as u16) * crate::ir8::PC_STRIDE);
+            .unwrap_or(0);
         let runs_once = Self::entry_runs_once(program, entry_pc);
         let skip_to = runs_once
             .then(|| Self::trivial_entry_target(program, entry_pc))
@@ -536,24 +706,38 @@ impl<'a> Emitter<'a> {
         // not known to run only once.
         let entry_runs_once = runs_once && skipped_entry.is_none();
 
+        let js_memory = config.js_memory();
         let memory_end = if config.memory_bytes_cap() == 0 {
             program.memory_end
         } else {
             config.memory_bytes_cap()
         };
-        let mem_cells = (memory_end as usize).div_ceil(2);
+        let (mem_names, mem_init) = if js_memory {
+            (Vec::new(), Vec::new())
+        } else {
+            let mem_cells = (memory_end as usize).div_ceil(2);
+            let mut mem_init = vec![0u16; mem_cells];
+            for (i, cell) in mem_init.iter_mut().enumerate() {
+                let lo = program.init_bytes.get(i * 2).copied().unwrap_or(0) as u16;
+                let hi = program.init_bytes.get(i * 2 + 1).copied().unwrap_or(0) as u16;
+                *cell = lo | (hi << 8);
+            }
+            let mem_hex_width = Self::cell_offset_hex_width(mem_cells);
+            let mem_names = (0..mem_cells)
+                .map(|i| Self::cell_name("m", i, mem_hex_width))
+                .collect::<Vec<_>>();
+            (mem_names, mem_init)
+        };
 
-        let mut mem_init = vec![0u16; mem_cells];
-        for (i, cell) in mem_init.iter_mut().enumerate() {
-            let lo = program.init_bytes.get(i * 2).copied().unwrap_or(0) as u16;
-            let hi = program.init_bytes.get(i * 2 + 1).copied().unwrap_or(0) as u16;
-            *cell = lo | (hi << 8);
-        }
-
-        let mem_hex_width = Self::cell_offset_hex_width(mem_cells);
-        let mem_names = (0..mem_cells)
-            .map(|i| Self::cell_name("m", i, mem_hex_width))
-            .collect::<Vec<_>>();
+        let rom_words: Vec<i32> = config
+            .rom_bytes()
+            .chunks(4)
+            .map(|c| {
+                let mut b = [0u8; 4];
+                b[..c.len()].copy_from_slice(c);
+                i32::from_le_bytes(b)
+            })
+            .collect();
 
         let (uses_callstack, uses_exceptions, uses_exc_payload, usage) =
             Self::scan_program(program);
@@ -572,9 +756,17 @@ impl<'a> Emitter<'a> {
             Vec::new()
         };
         // Increments use the store merge machinery: they need a store slot.
-        let mut max_mem_store_slots = usize::from(usage.uses_mem_inc);
+        let mut max_mem_store_slots = if js_memory {
+            0
+        } else {
+            usize::from(usage.uses_mem_inc)
+        };
         let mut max_mem_read_slots = 0usize;
         let mut max_mem_addr_slots = 0usize;
+        let mut max_rom_slots = 0usize;
+        let mut uses_rom = false;
+        let mut max_js_load_slots = 0usize;
+        let mut max_js_store_slots = 0usize;
         let mut max_cs_store_slots = 0usize;
         let mut max_cs_read_slots = 0usize;
         for cycle in &program.cycles {
@@ -583,6 +775,8 @@ impl<'a> Emitter<'a> {
             let mut cs_stores = 0usize;
             let mut cs_reads = 0usize;
             let mut addr_counts: HashMap<crate::ir8::Addr, usize> = HashMap::new();
+            let mut rom_addrs: std::collections::HashSet<crate::ir8::Addr> =
+                std::collections::HashSet::new();
             for op in &cycle.ops {
                 match op.kind {
                     Inst8Kind::StoreMem { addr, .. } => {
@@ -597,15 +791,27 @@ impl<'a> Emitter<'a> {
                         // Computes two bounds addresses.
                         *addr_counts.entry(addr).or_insert(0) += 2;
                     }
+                    Inst8Kind::RomReadByte { idx, .. } => {
+                        uses_rom = true;
+                        if idx.imm_value().is_none() {
+                            rom_addrs.insert(idx);
+                        }
+                    }
                     Inst8Kind::CsStore { .. } | Inst8Kind::CsStorePc { .. } => cs_stores += 1,
                     Inst8Kind::CsLoad { .. } | Inst8Kind::CsLoadPc { .. } => cs_reads += 1,
                     _ => {}
                 }
             }
             let addr_slots = addr_counts.values().filter(|&&n| n >= 2).count();
-            max_mem_store_slots = max_mem_store_slots.max(mem_stores.div_ceil(2));
-            max_mem_read_slots = max_mem_read_slots.max(mem_reads);
+            if js_memory {
+                max_js_load_slots = max_js_load_slots.max(mem_reads);
+                max_js_store_slots = max_js_store_slots.max(mem_stores);
+            } else {
+                max_mem_store_slots = max_mem_store_slots.max(mem_stores.div_ceil(2));
+                max_mem_read_slots = max_mem_read_slots.max(mem_reads);
+            }
             max_mem_addr_slots = max_mem_addr_slots.max(addr_slots);
+            max_rom_slots = max_rom_slots.max(rom_addrs.len());
             max_cs_store_slots = max_cs_store_slots.max(cs_stores);
             max_cs_read_slots = max_cs_read_slots.max(cs_reads);
         }
@@ -613,11 +819,28 @@ impl<'a> Emitter<'a> {
             &usage,
             uses_callstack,
             !program.global_init.is_empty(),
-            config.visualizers(),
+            config.visualizers() && !js_memory,
             max_mem_store_slots > 0
                 || max_mem_read_slots > 0
                 || (uses_callstack && (max_cs_store_slots > 0 || max_cs_read_slots > 0)),
         );
+
+        let fast_pc = config.fast_pc();
+        let max_cycle_temps = if fast_pc {
+            program
+                .cycles
+                .iter()
+                .map(|c| c.ops.iter().filter(|op| op.dst.is_some()).count())
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let live_out = if fast_pc && !uses_exceptions {
+            Self::compute_cycle_liveness(program)
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             program,
@@ -626,6 +849,14 @@ impl<'a> Emitter<'a> {
             entry_runs_once,
             js_clock: config.js_clock(),
             js_coprocessor: config.js_coprocessor(),
+            js_memory,
+            js_mem_visualizer: config.visualizers() && js_memory,
+            js_x86_regs_addr: if config.visualizers() && js_memory {
+                config.js_x86_regs_addr
+            } else {
+                None
+            },
+            fast_pc,
             js_clock_debugger: config.js_clock_debugger(),
             mem_trap: config.mem_trap(),
             cs_trap: config.cs_trap(),
@@ -634,18 +865,168 @@ impl<'a> Emitter<'a> {
             memory_end,
             mem_names,
             mem_init,
+            rom_words,
+            uses_rom,
             cs_names,
             uses_exceptions,
             uses_exc_payload,
             uses_bitcount: usage.uses_bitcount,
-            uses_mem_inc: usage.uses_mem_inc,
+            uses_mem_inc: if js_memory { false } else { usage.uses_mem_inc },
             max_mem_store_slots,
             max_mem_read_slots,
             max_mem_addr_slots,
+            max_rom_slots,
+            max_cycle_temps,
+            live_out,
+            max_js_load_slots,
+            max_js_store_slots,
             max_cs_store_slots,
             max_cs_read_slots,
             mem_merge_fn: std::cell::OnceCell::new(),
         })
+    }
+
+    /// Backward register liveness across scheduled cycles for `--fast-pc`
+    /// cross-PC dead-register pruning.
+    fn compute_cycle_liveness(program: &Ir8Program) -> Vec<std::collections::HashSet<u16>> {
+        use std::collections::HashSet;
+        let n = program.cycles.len();
+        let pc_to_idx: HashMap<u16, usize> = program
+            .cycles
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.pc.index(), i))
+            .collect();
+
+        // Collect all continuation PCs (conservative Return targets).
+        let mut all_cont_idxs: Vec<usize> = Vec::new();
+        for c in &program.cycles {
+            if let Terminator8::CallSetup { cont, .. } = c.terminator
+                && let Some(&idx) = pc_to_idx.get(&cont.index())
+            {
+                all_cont_idxs.push(idx);
+            }
+        }
+
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut uses: Vec<HashSet<u16>> = vec![HashSet::new(); n];
+        let mut defs: Vec<HashSet<u16>> = vec![HashSet::new(); n];
+
+        for (i, c) in program.cycles.iter().enumerate() {
+            let mut has_blocking_getchar = false;
+            for op in &c.ops {
+                if matches!(op.kind, Inst8Kind::Getchar { blocking: true }) {
+                    has_blocking_getchar = true;
+                }
+                for u in op.uses() {
+                    let r = u.expect_vreg();
+                    if !defs[i].contains(&r) {
+                        uses[i].insert(r);
+                    }
+                }
+                if let Some(d) = op.dst {
+                    defs[i].insert(d.expect_vreg());
+                }
+            }
+            for u in c.terminator.uses() {
+                let r = u.expect_vreg();
+                if !defs[i].contains(&r) {
+                    uses[i].insert(r);
+                }
+            }
+            if has_blocking_getchar {
+                succs[i].push(i);
+            }
+            let mut push_pc = |pc: crate::ir8::Pc| {
+                if let Some(&idx) = pc_to_idx.get(&pc.index()) {
+                    succs[i].push(idx);
+                }
+            };
+            match &c.terminator {
+                Terminator8::Goto(pc) => push_pc(*pc),
+                Terminator8::Branch {
+                    if_true, if_false, ..
+                } => {
+                    push_pc(*if_true);
+                    push_pc(*if_false);
+                }
+                Terminator8::Switch {
+                    targets, default, ..
+                } => {
+                    for &t in targets {
+                        push_pc(t);
+                    }
+                    push_pc(*default);
+                }
+                Terminator8::CallSetup {
+                    callee_entry,
+                    cont,
+                    callee_arg_vregs,
+                    ..
+                } => match callee_entry {
+                    CallTarget::Pc(pc) => {
+                        push_pc(*pc);
+                        push_pc(*cont);
+                        for w in callee_arg_vregs {
+                            for b in w.bytes() {
+                                if let Val8::VReg(r) = b {
+                                    defs[i].insert(r);
+                                }
+                            }
+                        }
+                    }
+                    CallTarget::Builtin(_) => {
+                        push_pc(*cont);
+                        for r in 0..4u16 {
+                            defs[i].insert(r);
+                        }
+                    }
+                },
+                Terminator8::Return { val } => {
+                    succs[i].extend_from_slice(&all_cont_idxs);
+                    if let Some(vw) = val {
+                        for r in 0..4u16 {
+                            defs[i].insert(r);
+                        }
+                        if vw.hi.is_some() {
+                            for r in 4..8u16 {
+                                defs[i].insert(r);
+                            }
+                        }
+                    }
+                }
+                Terminator8::Exit { .. } | Terminator8::Trap(_) => {}
+            }
+        }
+
+        let mut live_in: Vec<HashSet<u16>> = vec![HashSet::new(); n];
+        let mut live_out: Vec<HashSet<u16>> = vec![HashSet::new(); n];
+
+        loop {
+            let mut changed = false;
+            for i in (0..n).rev() {
+                let mut new_out = HashSet::new();
+                for &s in &succs[i] {
+                    new_out.extend(live_in[s].iter().copied());
+                }
+                let mut new_in = uses[i].clone();
+                for &r in &new_out {
+                    if !defs[i].contains(&r) {
+                        new_in.insert(r);
+                    }
+                }
+                if new_out != live_out[i] || new_in != live_in[i] {
+                    live_out[i] = new_out;
+                    live_in[i] = new_in;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        live_out
     }
 
     /// Upper bound on the call stack cells any execution touches, or `None`
@@ -712,6 +1093,14 @@ impl<'a> Emitter<'a> {
                             let (callee_need, callee_ret) =
                                 depth(*callee, by_pc, limit, memo, active)?;
                             need = need.max(sp + callee_need);
+                            if *callee == *cont {
+                                // Tail call: transfers directly to callee; callee's
+                                // return is this function's return (do not re-walk cont).
+                                ret_delta = Some(
+                                    ret_delta.map_or(sp + callee_ret, |d| d.max(sp + callee_ret)),
+                                );
+                                continue;
+                            }
                             after = sp + callee_ret;
                         }
                         work.push((*cont, after));
@@ -973,17 +1362,25 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    /// Comparison helpers called by the generated CSS. The usage scan
-    /// predicts most of them from the IR, but CSS folding can introduce
-    /// one (e.g. `1 - --ge(a, b)` → `--lt(a, b)`).
+    /// Helper `@function`s actually called by the final CSS after folding,
+    /// dead-declaration elimination, and late-pass inlining.
     fn helpers_called(css: &[&str]) -> TemplateFeatures {
-        const HELPERS: [(&str, TemplateFeatures); 6] = [
-            ("--eqz(", TemplateFeatures::FN_EQZ),
-            ("--nez(", TemplateFeatures::FN_NEZ),
-            ("--eq(", TemplateFeatures::FN_EQ),
-            ("--ne(", TemplateFeatures::FN_NE),
-            ("--lt(", TemplateFeatures::FN_LT),
-            ("--ge(", TemplateFeatures::FN_GE),
+        type F = TemplateFeatures;
+        const HELPERS: [(&str, TemplateFeatures); 14] = [
+            ("--sel(", F::FN_SEL),
+            ("--eqz(", F::FN_EQZ),
+            ("--nez(", F::FN_NEZ),
+            ("--eq(", F::FN_EQ),
+            ("--eq1(", F::FN_EQ1),
+            ("--ne(", F::FN_NE),
+            ("--lt(", F::FN_LT),
+            ("--ge(", F::FN_GE),
+            ("--inrange(", F::FN_INRANGE),
+            ("--mhalf(", F::FN_MHALF),
+            ("--mpar(", F::FN_MPAR),
+            ("--mlo(", F::FN_MLO),
+            ("--mhi(", F::FN_MHI),
+            ("--mload(", F::FN_MLOAD),
         ];
         let calls = |text: &str, call: &str| {
             text.match_indices(call).any(|(i, _)| {
@@ -993,15 +1390,37 @@ impl<'a> Emitter<'a> {
                     .is_some_and(crate::css::is_custom_name_cont)
             })
         };
-        HELPERS
+        let mut out = HELPERS
             .into_iter()
             .filter(|(call, _)| css.iter().any(|text| calls(text, call)))
-            .fold(TemplateFeatures::empty(), |acc, (_, flag)| acc | flag)
+            .fold(F::empty(), |acc, (_, flag)| acc | flag);
+        // Transitive dependencies inside base.html `@function` bodies:
+        if out.contains(F::FN_INRANGE) {
+            out |= F::FN_LT;
+        }
+        if out.contains(F::FN_MLOAD) {
+            out |= F::FN_MHALF;
+        }
+        out
     }
 
     fn apply_template_features(&self, mut html: String, css: &[&str]) -> anyhow::Result<String> {
         type F = TemplateFeatures;
-        let f = &(self.features | Self::helpers_called(css));
+        const ALL_FNS: F = F::FN_SEL
+            .union(F::FN_EQZ)
+            .union(F::FN_NEZ)
+            .union(F::FN_EQ)
+            .union(F::FN_EQ1)
+            .union(F::FN_NE)
+            .union(F::FN_LT)
+            .union(F::FN_GE)
+            .union(F::FN_INRANGE)
+            .union(F::FN_MHALF)
+            .union(F::FN_MPAR)
+            .union(F::FN_MLO)
+            .union(F::FN_MHI)
+            .union(F::FN_MLOAD);
+        let f = &((self.features & !ALL_FNS) | Self::helpers_called(css));
         let has = |flag| f.contains(flag);
         for (keep, is_html, name) in [
             (has(F::PROP_FB), false, "PROP_FB"),
@@ -1012,6 +1431,7 @@ impl<'a> Emitter<'a> {
             (has(F::FN_EQZ), false, "FN_EQZ"),
             (has(F::FN_NEZ), false, "FN_NEZ"),
             (has(F::FN_EQ), false, "FN_EQ"),
+            (has(F::FN_EQ1), false, "FN_EQ1"),
             (has(F::FN_NE), false, "FN_NE"),
             (has(F::FN_LT), false, "FN_LT"),
             (has(F::FN_GE), false, "FN_GE"),
@@ -1050,12 +1470,46 @@ impl<'a> Emitter<'a> {
             (has(F::PROP_KB), false, "KB_CSS"),
             (has(F::PROP_KB), false, "KB_HINT_CSS"),
             (has(F::PROP_KB), false, "KB_CLK_DEFAULT"),
-            (has(F::PROP_KB), false, "KB_INPUT_CSS"),
-            (has(F::PROP_KB), true, "KB_HTML"),
+            (has(F::PROP_KB) && !self.js_clock, false, "KB_INPUT_CSS"),
+            (has(F::PROP_KB) && !self.js_clock, true, "KB_HTML_CSS_CLOCK"),
+            (has(F::PROP_KB) && self.js_clock, true, "KB_HTML_JS_CLOCK"),
             (self.js_coprocessor, false, "JS_COPROCESSOR_RUNTIME"),
+            (self.js_memory, false, "JS_MEMORY_RUNTIME"),
+            (
+                self.js_memory && self.max_rom_slots > 0,
+                false,
+                "JS_ROM_RUNTIME",
+            ),
+            (self.js_mem_visualizer, false, "JS_MEM_VIS_CSS"),
+            (self.js_mem_visualizer, true, "JS_MEM_VIS_HTML"),
+            (self.js_mem_visualizer, false, "JS_MEM_VIS_RUNTIME"),
+            (
+                self.js_x86_regs_addr.is_some(),
+                false,
+                "JS_X86_REGS_VIS_CSS",
+            ),
+            (
+                self.js_x86_regs_addr.is_some(),
+                true,
+                "JS_X86_REGS_VIS_HTML",
+            ),
+            (
+                self.js_x86_regs_addr.is_some(),
+                false,
+                "JS_X86_REGS_VIS_RUNTIME",
+            ),
+            (!self.fast_pc, false, "CONTAINER_CLK_CSS"),
+            (self.fast_pc, false, "FAST_PC_CSS"),
+            (!self.fast_pc, false, "CONTAINER_CLK_RUNTIME"),
+            (self.fast_pc, false, "FAST_PC_RUNTIME"),
             (self.js_clock, true, "JS_CLOCK_RUNTIME"),
             (self.js_clock_debugger, false, "JS_CLOCK_DEBUGGER_CSS"),
             (self.js_clock_debugger, false, "JS_CLOCK_DEBUGGER_RUNTIME"),
+            (
+                self.js_clock && !self.js_clock_debugger,
+                false,
+                "JS_CLOCK_FAST_BATCH",
+            ),
             (
                 self.js_clock_debugger && has(F::PROP_RNG),
                 false,
@@ -1077,4 +1531,28 @@ impl<'a> Emitter<'a> {
         }
         Ok(html)
     }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
