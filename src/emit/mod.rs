@@ -39,6 +39,7 @@ const PC_RULES_PLACEHOLDER: &str = "/*__WSS_PC_RULES__*/";
 const TERMINAL_ID_PLACEHOLDER: &str = "/*__WSS_TERMINAL_ID__*/";
 const ENTRY_PC_PLACEHOLDER: &str = "/*__WSS_ENTRY_PC__*/";
 const P2_PCS_PLACEHOLDER: &str = "/*__WSS_P2_PCS__*/";
+const KB_READ_PCS_PLACEHOLDER: &str = "/*__WSS_KB_READ_PCS__*/";
 const READ_LOOKUP_CHUNK: usize = 32;
 const VIS_SHADOW_CHUNK: usize = 8;
 const VIS_COLS: usize = 128;
@@ -470,6 +471,17 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
         .map(|pc| pc.to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let kb_read_pcs_str = program
+        .cycles
+        .iter()
+        .filter(|c| {
+            c.ops
+                .iter()
+                .any(|op| matches!(op.kind, Inst8Kind::Getchar { .. }))
+        })
+        .map(|c| c.pc.index().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let mut html = BASE_HTML.to_string();
     for (ph, rep) in [
         (PROPS_PLACEHOLDER, props_css.as_str()),
@@ -478,6 +490,7 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
         (TERMINAL_ID_PLACEHOLDER, terminal_id_attr.as_str()),
         (ENTRY_PC_PLACEHOLDER, entry_pc_str.as_str()),
         (P2_PCS_PLACEHOLDER, p2_pcs_str.as_str()),
+        (KB_READ_PCS_PLACEHOLDER, kb_read_pcs_str.as_str()),
         (SUPPORT_PLACEHOLDER, support_css.as_str()),
         (TERMINAL_PCS_PLACEHOLDER, &terminal_pcs),
         (DEBUGGER_CYCLES_PLACEHOLDER, &debugger_cycles),

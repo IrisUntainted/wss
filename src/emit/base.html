@@ -336,6 +336,22 @@ Please try an up-to-date Chromium-based browser.
     let clock = 0;
     const phasesPerInstruction = 4;
     const terminalPcs = new Set([/*__WSS_TERMINAL_PCS__*/]);
+    const kbReadPcs = new Set([/*__WSS_KB_READ_PCS__*/]);
+    const kbQueue = [];
+    function syncQueuedKey() {
+        if (kbQueue.length > 0) {
+            clkEl.style.setProperty("--kb", String(kbQueue[0]), "important");
+        } else {
+            clkEl.style.removeProperty("--kb");
+        }
+    }
+    function enqueueKey(code) {
+        if (kbReadPcs.size === 0) return;
+        kbQueue.push(code);
+        if (kbQueue.length === 1) {
+            syncQueuedKey();
+        }
+    }
     const followSlackPx = 4;
     let followScreenBottom = true;
     let halted = false;
@@ -770,6 +786,7 @@ Please try an up-to-date Chromium-based browser.
     /*__WSS_KEEP_FAST_PC_RUNTIME_END__*/
 
     function tickSingleInstruction() {
+        let executedPc = -1;
         for (let i = 0; i < phasesPerInstruction; i++) {
             const phase = clock;
             let hasP2 = true;
@@ -792,11 +809,14 @@ Please try an up-to-date Chromium-based browser.
             clock = (clock + 1) & 3;
             const cs = getComputedStyle(terminalEl);
             cs.getPropertyValue("--_1pc");
-            /*__WSS_KEEP_FAST_PC_RUNTIME_START__*/
             if (phase === 1) {
-                curPcId = readIntStyle(cs, "--_1pc", curPcId);
+                executedPc = readIntStyle(cs, "--_1pc", -1);
+                /*__WSS_KEEP_FAST_PC_RUNTIME_START__*/
+                if (executedPc !== -1) {
+                    curPcId = executedPc;
+                }
+                /*__WSS_KEEP_FAST_PC_RUNTIME_END__*/
             }
-            /*__WSS_KEEP_FAST_PC_RUNTIME_END__*/
             /*__WSS_KEEP_JS_COPROCESSOR_RUNTIME_START__*/
             if (phase === 2 && hasP2) {
                 runCoprocessor(cs);
@@ -810,6 +830,10 @@ Please try an up-to-date Chromium-based browser.
                 commitJsMemoryStores(cs);
             }
             /*__WSS_KEEP_JS_MEMORY_RUNTIME_END__*/
+            if (phase === 3 && kbQueue.length > 0 && kbReadPcs.has(executedPc)) {
+                kbQueue.shift();
+                syncQueuedKey();
+            }
         }
         /*__WSS_KEEP_JS_MEM_VIS_RUNTIME_START__*/
         jsMemTotalCycles += 1;
@@ -1054,20 +1078,6 @@ Please try an up-to-date Chromium-based browser.
     function initializeJsKeyboard() {
         const kbEl = document.querySelector(".kb");
         const shiftToggle = document.getElementById("shift-toggle");
-        let heldByPointer = false;
-        let heldByKey = false;
-        const setLiveKey = (code) => {
-            if (code == null) {
-                clkEl.style.removeProperty("--kb");
-            } else {
-                clkEl.style.setProperty("--kb", String(code), "important");
-            }
-        };
-        const clearPointerKey = () => {
-            if (!heldByPointer) return;
-            heldByPointer = false;
-            if (!heldByKey) setLiveKey(null);
-        };
         if (kbEl) {
             kbEl.addEventListener("pointerdown", (event) => {
                 if (halted) return;
@@ -1080,12 +1090,9 @@ Please try an up-to-date Chromium-based browser.
                 const dataKey = Number.parseInt(keyEl.getAttribute("data-key"), 10);
                 if (!Number.isFinite(dataKey)) return;
                 const code = decodeVirtualKey(dataKey, !!(shiftToggle && shiftToggle.checked));
-                heldByPointer = true;
-                setLiveKey(code);
+                enqueueKey(code);
                 event.preventDefault();
             });
-            window.addEventListener("pointerup", clearPointerKey);
-            window.addEventListener("pointercancel", clearPointerKey);
         }
         window.addEventListener("keydown", (event) => {
             if (halted || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -1108,19 +1115,8 @@ Please try an up-to-date Chromium-based browser.
                 return;
             }
             /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_END__*/
-            heldByKey = true;
-            setLiveKey(code);
+            enqueueKey(code);
             event.preventDefault();
-        });
-        window.addEventListener("keyup", () => {
-            if (!heldByKey) return;
-            heldByKey = false;
-            if (!heldByPointer) setLiveKey(null);
-        });
-        window.addEventListener("blur", () => {
-            heldByPointer = false;
-            heldByKey = false;
-            setLiveKey(null);
         });
     }
 

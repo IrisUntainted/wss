@@ -779,6 +779,7 @@ int _start(void) {
                 slow_flags &= ~1u;
                 scratch_int = try_getchar();
                 if (scratch_int >= 0) {
+                    if (scratch_int == 10) scratch_int = 13;
                     mem[0x4A6] = (u8)scratch_int;
                     if (mem[0x4A6] == 0x1B) slow_flags |= 1u;
                     reg_ip = pc_interrupt_fn(7, reg_ip);
