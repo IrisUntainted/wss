@@ -163,6 +163,15 @@ impl<'a> Emitter<'a> {
                     pl(out, &format!("--jmsv{s}"), 0);
                 }
             }
+            if self.max_rom_slots > 0 {
+                pl(out, "--jrom_n", 0);
+                for s in 0..self.max_rom_slots {
+                    pl(out, &format!("--jroma{s}"), -1);
+                    for lane in 0..4u8 {
+                        pl(out, &format!("--jromv{s}_{lane}"), 0);
+                    }
+                }
+            }
         }
     }
 }

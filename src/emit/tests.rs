@@ -1036,10 +1036,23 @@ fn emit_html_js_memory_and_rom_lut() {
     assert!(html.contains("@property --jmsa0"));
     assert!(!html.contains("--_0m000"));
     assert!(!html.contains("--read_m16"));
-    assert!(html.contains("@function --rom_l2_0_0(--l) { result: if("));
-    assert!(html.contains("@function --rom_read(--i <integer>)"));
+    assert!(html.contains("const jsRom ="));
+    assert!(html.contains("function serviceJsRomReads"));
+    assert!(html.contains("@property --jrom_n"));
+    assert!(html.contains("@property --jroma0"));
+    assert!(html.contains("@property --jromv0_0"));
+    assert!(!html.contains("@function --rom_read"));
     assert!(!html.contains("@property --romv0"));
     assert!(html.contains("@container style(--clk: 3) or style(--clk: 0)"));
+
+    // Without --js-memory, --rom still emits the pure-CSS 3-level @function LUT.
+    let css_rom_config =
+        EmitConfig::default().with_rom_bytes(vec![0x78, 0x56, 0x34, 0x12, 0xef, 0xbe, 0xad, 0xde]);
+    let css_rom_html = emit_program_with_config(&program, css_rom_config)
+        .expect("pure-CSS ROM emit should succeed");
+    assert!(css_rom_html.contains("@function --rom_l2_0_0(--l) { result: if("));
+    assert!(css_rom_html.contains("@function --rom_read(--i <integer>)"));
+    assert!(!css_rom_html.contains("function serviceJsRomReads"));
 }
 
 #[test]

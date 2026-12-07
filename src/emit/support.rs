@@ -75,7 +75,7 @@ impl<'a> Emitter<'a> {
             Self::emit_chunked_read_function(out, "--read_m16", &mem_reads);
         }
 
-        if self.uses_rom {
+        if self.uses_rom && !self.js_memory {
             self.emit_rom_lut(out);
         }
 

@@ -236,7 +236,11 @@ fn schedule_block_ops_fast_pc(
         }
 
         let uses = inst.uses();
-        let is_js_load = js_memory && matches!(inst.kind, Inst8Kind::LoadMem { .. });
+        let is_js_load = js_memory
+            && matches!(
+                inst.kind,
+                Inst8Kind::LoadMem { .. } | Inst8Kind::RomReadByte { .. }
+            );
         let input_depth = uses
             .iter()
             .filter_map(|v| cur_defs.get(&v.expect_vreg()).copied())

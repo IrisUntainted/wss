@@ -780,6 +780,32 @@ Please try an up-to-date Chromium-based browser.
     }
     /*__WSS_KEEP_JS_MEMORY_RUNTIME_END__*/
 
+    /*__WSS_KEEP_JS_ROM_RUNTIME_START__*/
+    const jsRom = (() => {
+        const b64 = "/*__WSS_JS_ROM_B64__*/";
+        if (!b64) return new Uint8Array(0);
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+            bytes[i] = bin.charCodeAt(i);
+        }
+        return bytes;
+    })();
+
+    function serviceJsRomReads(style) {
+        const n = readIntStyle(style, "--jrom_n", 0);
+        for (let s = 0; s < n; s++) {
+            const idx = readIntStyle(style, `--jroma${s}`, -1);
+            const off = idx >= 0 ? idx * 4 : -1;
+            const ok = off >= 0 && off + 3 < jsRom.length;
+            terminalEl.style.setProperty(`--jromv${s}_0`, String(ok ? jsRom[off] : 0), "important");
+            terminalEl.style.setProperty(`--jromv${s}_1`, String(ok ? jsRom[off + 1] : 0), "important");
+            terminalEl.style.setProperty(`--jromv${s}_2`, String(ok ? jsRom[off + 2] : 0), "important");
+            terminalEl.style.setProperty(`--jromv${s}_3`, String(ok ? jsRom[off + 3] : 0), "important");
+        }
+    }
+    /*__WSS_KEEP_JS_ROM_RUNTIME_END__*/
+
     /*__WSS_KEEP_FAST_PC_RUNTIME_START__*/
     let curPcId = /*__WSS_ENTRY_PC__*/;
     const p2Pcs = new Set([/*__WSS_P2_PCS__*/]);
@@ -830,6 +856,11 @@ Please try an up-to-date Chromium-based browser.
                 commitJsMemoryStores(cs);
             }
             /*__WSS_KEEP_JS_MEMORY_RUNTIME_END__*/
+            /*__WSS_KEEP_JS_ROM_RUNTIME_START__*/
+            if (phase === 2 && hasP2) {
+                serviceJsRomReads(cs);
+            }
+            /*__WSS_KEEP_JS_ROM_RUNTIME_END__*/
             if (phase === 3 && kbQueue.length > 0 && kbReadPcs.has(executedPc)) {
                 kbQueue.shift();
                 syncQueuedKey();

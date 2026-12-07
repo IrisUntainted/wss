@@ -35,6 +35,7 @@ const DEBUGGER_CYCLES_PLACEHOLDER: &str = "/*__WSS_DEBUGGER_CYCLES__*/";
 const MLOAD_READ_PLACEHOLDER: &str = "/*__WSS_MLOAD_READ__*/";
 const JS_MEM_SIZE_PLACEHOLDER: &str = "/*__WSS_JS_MEM_SIZE__*/";
 const JS_MEM_INIT_B64_PLACEHOLDER: &str = "/*__WSS_JS_MEM_INIT_B64__*/";
+const JS_ROM_B64_PLACEHOLDER: &str = "/*__WSS_JS_ROM_B64__*/";
 const PC_RULES_PLACEHOLDER: &str = "/*__WSS_PC_RULES__*/";
 const TERMINAL_ID_PLACEHOLDER: &str = "/*__WSS_TERMINAL_ID__*/";
 const ENTRY_PC_PLACEHOLDER: &str = "/*__WSS_ENTRY_PC__*/";
@@ -390,6 +391,15 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
             *external.entry(format!("jmsa{s}")).or_insert(0) += 1;
             *external.entry(format!("jmsv{s}")).or_insert(0) += 1;
         }
+        if emitter.max_rom_slots > 0 {
+            *external.entry("jrom_n".to_string()).or_insert(0) += 1;
+            for s in 0..emitter.max_rom_slots {
+                *external.entry(format!("jroma{s}")).or_insert(0) += 1;
+                for lane in 0..4u8 {
+                    *external.entry(format!("jromv{s}_{lane}")).or_insert(0) += 1;
+                }
+            }
+        }
     }
     // The debugger reads every `--r{n}` from JS: keep them all observable.
     let debugger_regs: Vec<String> = if emitter.js_clock_debugger {
@@ -464,6 +474,20 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
     } else {
         String::new()
     };
+    let js_rom_b64 = if emitter.js_memory && emitter.max_rom_slots > 0 {
+        let trimmed_words = emitter
+            .rom_words
+            .iter()
+            .rposition(|&w| w != 0)
+            .map_or(0, |i| i + 1);
+        let mut rom_bytes = Vec::with_capacity(trimmed_words * 4);
+        for &w in &emitter.rom_words[..trimmed_words] {
+            rom_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        encode_base64(&rom_bytes)
+    } else {
+        String::new()
+    };
     let terminal_id_attr = String::new();
     let entry_pc_str = emitter.entry_pc.to_string();
     let p2_pcs_str = p2_pcs
@@ -497,6 +521,7 @@ fn emit_html(emitter: &Emitter, program: &Ir8Program) -> anyhow::Result<String> 
         (MLOAD_READ_PLACEHOLDER, &mload_read),
         (JS_MEM_SIZE_PLACEHOLDER, &js_mem_size),
         (JS_MEM_INIT_B64_PLACEHOLDER, &js_mem_init_b64),
+        (JS_ROM_B64_PLACEHOLDER, &js_rom_b64),
     ] {
         html = render(&html, ph, rep)?;
     }
@@ -1428,6 +1453,11 @@ impl<'a> Emitter<'a> {
             (has(F::PROP_KB) && self.js_clock, true, "KB_HTML_JS_CLOCK"),
             (self.js_coprocessor, false, "JS_COPROCESSOR_RUNTIME"),
             (self.js_memory, false, "JS_MEMORY_RUNTIME"),
+            (
+                self.js_memory && self.max_rom_slots > 0,
+                false,
+                "JS_ROM_RUNTIME",
+            ),
             (self.js_mem_visualizer, false, "JS_MEM_VIS_CSS"),
             (self.js_mem_visualizer, true, "JS_MEM_VIS_HTML"),
             (self.js_mem_visualizer, false, "JS_MEM_VIS_RUNTIME"),

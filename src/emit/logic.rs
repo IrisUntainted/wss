@@ -232,6 +232,8 @@ impl<'a> Emitter<'a> {
         let mut jms_n_arms = String::new();
         let mut jmsa_arms = vec![String::new(); self.max_js_store_slots];
         let mut jmsv_arms = vec![String::new(); self.max_js_store_slots];
+        let mut jrom_n_arms = String::new();
+        let mut jroma_arms = vec![String::new(); self.max_rom_slots];
 
         let global_bool_regs = Self::collect_bool_regs(self.program);
 
@@ -453,25 +455,33 @@ impl<'a> Emitter<'a> {
                                     let hi = Self::val_expr(&reg_now, idx.hi);
                                     let b2 = Self::val_expr(&reg_now, idx.b2);
                                     let idx_expr = Self::byte_addr_expr(&lo, &hi, &b2, 0);
-                                    Self::push_arm(
-                                        &mut romv_arms[s],
-                                        pc,
-                                        format!("--rom_read({idx_expr})"),
-                                    );
+                                    if self.js_memory {
+                                        Self::push_arm(&mut jroma_arms[s], pc, idx_expr);
+                                    } else {
+                                        Self::push_arm(
+                                            &mut romv_arms[s],
+                                            pc,
+                                            format!("--rom_read({idx_expr})"),
+                                        );
+                                    }
                                     s
                                 };
-                                match lane {
-                                    0 => format!("mod(var(--romv{rs}), 256)"),
-                                    1 => format!(
-                                        "mod(round(down, calc(var(--romv{rs}) / 256)), 256)"
-                                    ),
-                                    2 => format!(
-                                        "mod(round(down, calc(var(--romv{rs}) / 65536)), 256)"
-                                    ),
-                                    3 => format!(
-                                        "mod(round(down, calc(var(--romv{rs}) / 16777216)), 256)"
-                                    ),
-                                    _ => "0".to_string(),
+                                if self.js_memory {
+                                    format!("var(--jromv{rs}_{lane})")
+                                } else {
+                                    match lane {
+                                        0 => format!("mod(var(--romv{rs}), 256)"),
+                                        1 => format!(
+                                            "mod(round(down, calc(var(--romv{rs}) / 256)), 256)"
+                                        ),
+                                        2 => format!(
+                                            "mod(round(down, calc(var(--romv{rs}) / 65536)), 256)"
+                                        ),
+                                        3 => format!(
+                                            "mod(round(down, calc(var(--romv{rs}) / 16777216)), 256)"
+                                        ),
+                                        _ => "0".to_string(),
+                                    }
                                 }
                             };
                             reg_now.insert(dst.expect_vreg(), expr);
@@ -754,6 +764,9 @@ impl<'a> Emitter<'a> {
             if next_js_store_slot > 0 {
                 Self::push_arm(&mut jms_n_arms, pc, next_js_store_slot);
             }
+            if self.js_memory && next_rom_slot > 0 {
+                Self::push_arm(&mut jrom_n_arms, pc, next_rom_slot);
+            }
 
             if self.uses_callstack() {
                 for (s, cs) in cs_stores.iter().enumerate().take(self.max_cs_store_slots) {
@@ -916,8 +929,10 @@ impl<'a> Emitter<'a> {
         for (s, arms) in mb_arms.iter().enumerate() {
             Self::emit_if_or_fallback(out, &format!("--mb{s}"), arms, "0");
         }
-        for (s, arms) in romv_arms.iter().enumerate() {
-            Self::emit_if_or_fallback(out, &format!("--romv{s}"), arms, "0");
+        if !self.js_memory {
+            for (s, arms) in romv_arms.iter().enumerate() {
+                Self::emit_if_or_fallback(out, &format!("--romv{s}"), arms, "0");
+            }
         }
         for (s, arms) in t_arms.iter().enumerate() {
             Self::emit_if_or_fallback(out, &format!("--t{s}"), arms, "0");
@@ -936,6 +951,12 @@ impl<'a> Emitter<'a> {
                 }
                 for (s, arms) in jmsv_arms.iter().enumerate() {
                     Self::emit_if_or_fallback(out, &format!("--jmsv{s}"), arms, "0");
+                }
+            }
+            if self.max_rom_slots > 0 {
+                Self::emit_if_or_fallback(out, "--jrom_n", &jrom_n_arms, "0");
+                for (s, arms) in jroma_arms.iter().enumerate() {
+                    Self::emit_if_or_fallback(out, &format!("--jroma{s}"), arms, "-1");
                 }
             }
         }

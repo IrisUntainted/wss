@@ -205,6 +205,8 @@ pub(super) fn print_phase_gated_logic(doc: &Doc, keep_phase2_loads: bool) -> Str
                     || (keep_phase2_loads
                         && (n.starts_with("--jmla")
                             || n == "--jml_n"
+                            || n.starts_with("--jroma")
+                            || n == "--jrom_n"
                             || n.starts_with("--mb")
                             || n == "--pc_hi"
                             || n == "--pc_hi_r"
@@ -243,10 +245,18 @@ fn is_self_reg_copy(reg_name: &str, node: &Node) -> bool {
 fn is_prop_with_matching_initial(name: &str) -> bool {
     matches!(
         name,
-        "--jml_n" | "--jms_n" | "--cop_op" | "--mik" | "--mio" | "--mid" | "--wait_input"
+        "--jml_n"
+            | "--jms_n"
+            | "--jrom_n"
+            | "--cop_op"
+            | "--mik"
+            | "--mio"
+            | "--mid"
+            | "--wait_input"
     ) || name.starts_with("--jmla")
         || name.starts_with("--jmsa")
         || name.starts_with("--jmsv")
+        || name.starts_with("--jroma")
         || name.starts_with("--cop_a")
         || name.starts_with("--cop_b")
         || name.starts_with("--t")
@@ -425,8 +435,9 @@ pub(super) fn lower_to_fast_pc_rules(
                 unreachable!()
             };
             let is_reg = is_reg_name(&decl.name);
-            let is_phase2_only = matches!(decl.name.as_str(), "--jml_n" | "--cop_op")
+            let is_phase2_only = matches!(decl.name.as_str(), "--jml_n" | "--jrom_n" | "--cop_op")
                 || decl.name.starts_with("--jmla")
+                || decl.name.starts_with("--jroma")
                 || decl.name.starts_with("--cop_a")
                 || decl.name.starts_with("--cop_b");
             let is_mb = decl.name.starts_with("--mb");
