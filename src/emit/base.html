@@ -860,7 +860,8 @@ Please try an up-to-date Chromium-based browser.
         /*__WSS_KEEP_JS_CLOCK_DEBUGGER_RUNTIME_END__*/
         /*__WSS_KEEP_JS_CLOCK_FAST_BATCH_START__*/
         const MAX_BATCH = 64;
-        const frameDeadline = performance.now() + 50;
+        const frameStart = performance.now();
+        const frameDeadline = frameStart + 50;
         let batchCount = 0;
         do {
             tickSingleInstruction();
@@ -874,7 +875,11 @@ Please try an up-to-date Chromium-based browser.
                 break;
             }
             batchCount += 1;
-        } while (batchCount < MAX_BATCH && performance.now() < frameDeadline);
+            const now = performance.now();
+            if (now <= frameStart || now >= frameDeadline) {
+                break;
+            }
+        } while (batchCount < MAX_BATCH);
         /*__WSS_KEEP_JS_CLOCK_FAST_BATCH_END__*/
 
         /*__WSS_KEEP_JS_MEM_VIS_RUNTIME_START__*/

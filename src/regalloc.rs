@@ -106,6 +106,7 @@ fn regalloc_with(
 
     let owners = build_owner_info(&ir8)?;
     let referenced_vregs = collect_referenced_vregs(&ir8, &owners)?;
+    let callee_arg_cliques = collect_callee_arg_cliques(&ir8, &owners);
 
     let mut allocations: Vec<HashMap<u16, u16>> = vec![HashMap::new(); ir8.func_blocks.len()];
     let mut per_func_max_phys: Vec<u16> = vec![0; ir8.func_blocks.len()];
@@ -122,6 +123,7 @@ fn regalloc_with(
             func_id,
             &owners,
             &referenced_vregs[func_id],
+            &callee_arg_cliques[func_id],
         );
         per_func_max_phys[func_id] = max_phys;
         allocations[func_id] = vreg_to_phys;
@@ -150,15 +152,42 @@ fn collect_referenced_vregs(
     owners: &OwnerInfo,
 ) -> anyhow::Result<Vec<HashSet<u16>>> {
     let mut referenced = vec![HashSet::new(); ir8.func_blocks.len()];
-    for (func_id, blocks) in ir8.func_blocks.iter().enumerate() {
+    for blocks in &ir8.func_blocks {
         for_each_block_reg(blocks, |reg| {
-            if belongs_to_func(reg, func_id, owners) {
-                referenced[func_id].insert(reg.expect_vreg());
+            if let Some(owner) = owners.owner_of(reg) {
+                referenced[owner].insert(reg.expect_vreg());
             }
             Ok(())
         })?;
     }
     Ok(referenced)
+}
+
+fn collect_callee_arg_cliques(ir8: &Ir8Program, owners: &OwnerInfo) -> Vec<Vec<Vec<u16>>> {
+    let mut cliques = vec![Vec::new(); ir8.func_blocks.len()];
+    for blocks in &ir8.func_blocks {
+        for bb in blocks {
+            if let Terminator8::CallSetup {
+                callee_arg_vregs, ..
+            } = &bb.terminator
+            {
+                let mut by_owner: HashMap<FuncId, Vec<u16>> = HashMap::new();
+                for word in callee_arg_vregs {
+                    for reg in word.bytes() {
+                        if let Some(owner) = owners.owner_of(reg) {
+                            by_owner.entry(owner).or_default().push(reg.expect_vreg());
+                        }
+                    }
+                }
+                for (owner, regs) in by_owner {
+                    if regs.len() > 1 {
+                        cliques[owner].push(regs);
+                    }
+                }
+            }
+        }
+    }
+    cliques
 }
 
 /// Exact CFG interference-graph coloring on individual 8-bit virtual registers.
@@ -173,6 +202,7 @@ fn graph_color_vregs(
     func_id: FuncId,
     owners: &OwnerInfo,
     referenced: &HashSet<u16>,
+    callee_arg_cliques: &[Vec<u16>],
 ) -> (HashMap<u16, u16>, u16) {
     let mut all_vregs: Vec<u16> = referenced.iter().copied().collect();
     for info in live_infos {
@@ -203,16 +233,36 @@ fn graph_color_vregs(
     };
 
     // Function-entry live-in values (e.g. parameters) mutually interfere.
-    if let Some(entry_live) = live_infos.first() {
-        let entry_idxs: Vec<usize> = entry_live
-            .live_in
+    let entry_idxs: Vec<usize> = live_infos
+        .first()
+        .map(|entry_live| {
+            entry_live
+                .live_in
+                .iter()
+                .filter(|&&r| belongs_to_func(r, func_id, owners))
+                .filter_map(|r| vreg_to_idx.get(&r.expect_vreg()).copied())
+                .collect()
+        })
+        .unwrap_or_default();
+    for i in 0..entry_idxs.len() {
+        for j in (i + 1)..entry_idxs.len() {
+            add_edge(&mut adj, entry_idxs[i], entry_idxs[j]);
+        }
+    }
+    // Every `CallSetup.callee_arg_vregs` writes all parameter lanes in parallel,
+    // so unused parameter lanes must not share a physical register with any
+    // other parameter lane or entry live-in register.
+    for clique in callee_arg_cliques {
+        let idxs: Vec<usize> = clique
             .iter()
-            .filter(|&&r| belongs_to_func(r, func_id, owners))
-            .filter_map(|r| vreg_to_idx.get(&r.expect_vreg()).copied())
+            .filter_map(|v| vreg_to_idx.get(v).copied())
             .collect();
-        for i in 0..entry_idxs.len() {
-            for j in (i + 1)..entry_idxs.len() {
-                add_edge(&mut adj, entry_idxs[i], entry_idxs[j]);
+        for i in 0..idxs.len() {
+            for j in (i + 1)..idxs.len() {
+                add_edge(&mut adj, idxs[i], idxs[j]);
+            }
+            for &e in &entry_idxs {
+                add_edge(&mut adj, idxs[i], e);
             }
         }
     }

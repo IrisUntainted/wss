@@ -987,7 +987,7 @@ fn emit_html_buckets_large_pc_chains_and_uses_non_inherited_internal_props() {
     assert!(html.contains("--pc_hi: var(--pc_hi_r);"));
     assert!(html.contains("style(--pc_hi: 0)"));
     assert!(html.contains("style(--pc_hi: 1)"));
-    assert!(html.contains("performance.now() + 50"));
+    assert!(html.contains("frameStart + 50"));
 }
 
 #[test]
